@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { persist } from 'zustand/middleware';
 import type { Character, BookId, AbilityKey, WizardStep, CharacterAppearance } from '../types';
 import { WIZARD_STEPS } from '../types';
 import { PACT_MAGIC_TABLE, emptySlotState } from '../data/mechanics';
@@ -55,7 +56,6 @@ interface WizardState {
   step: WizardStep;
   draft: Draft;
   pointBuyRemaining: number;
-  standardArrayUnassigned: number[];
   rolledValues: number[];
   rolledDice: number[][];
 
@@ -64,7 +64,6 @@ interface WizardState {
   goPrev: () => void;
   updateDraft: (patch: Partial<Draft>) => void;
   setPointBuyScore: (ability: AbilityKey, score: number) => void;
-  assignStandardArray: (ability: AbilityKey, value: number) => void;
   rollAllDice: () => void;
   finalize: () => Character | null;
   reset: () => void;
@@ -82,11 +81,22 @@ function budgetForScores(scores: Partial<Record<AbilityKey, number>>): number {
   return 27 - spent;
 }
 
-export const useCreatorStore = create<WizardState>((set, get) => ({
+/**
+ * The half-built character survives a reload.
+ *
+ * It did not before, and this store was the ONLY user-facing one that didn't —
+ * so anything that ended the page mid-creation (a crash, the ErrorBoundary's own
+ * Reload button, closing the window) silently threw away every choice made so
+ * far. The crash screen even promised "your characters are saved", which was
+ * true of the library and false of the character being made right then.
+ *
+ * `finalize()` hands the character to the library and `reset()` clears this, so
+ * a finished character is never left behind as a stale draft.
+ */
+export const useCreatorStore = create<WizardState>()(persist((set, get) => ({
   step: 'books',
   draft: structuredClone(INITIAL_DRAFT),
   pointBuyRemaining: 27,
-  standardArrayUnassigned: [15, 14, 13, 12, 10, 8],
   rolledValues: [],
   rolledDice: [],
 
@@ -118,27 +128,6 @@ export const useCreatorStore = create<WizardState>((set, get) => ({
       return {
         draft: { ...s.draft, baseAbilityScores: scores },
         pointBuyRemaining: remaining,
-      };
-    }),
-
-  assignStandardArray: (ability, value) =>
-    set((s) => {
-      const current = { ...(s.draft.baseAbilityScores ?? { str:8,dex:8,con:8,int:8,wis:8,cha:8 }) };
-      const oldValue = current[ability];
-      current[ability] = value;
-      const stdArr = [15, 14, 13, 12, 10, 8];
-      // Remove the newly assigned value from the pool
-      let unassigned = s.standardArrayUnassigned.filter(v => v !== value);
-      // Only return the old value to the pool if it was actually taken from the pool.
-      // If it's still present in standardArrayUnassigned it was never taken (it's just
-      // the initial default of 8), so don't push a phantom duplicate back in.
-      if (oldValue && stdArr.includes(oldValue) && !s.standardArrayUnassigned.includes(oldValue)) {
-        unassigned.push(oldValue);
-      }
-      unassigned = unassigned.sort((a,b) => b-a);
-      return {
-        draft: { ...s.draft, baseAbilityScores: current },
-        standardArrayUnassigned: unassigned,
       };
     }),
 
@@ -348,7 +337,27 @@ export const useCreatorStore = create<WizardState>((set, get) => ({
   },
 
   reset: () =>
-    set({ step: 'books', draft: structuredClone(INITIAL_DRAFT), pointBuyRemaining: 27, standardArrayUnassigned: [15,14,13,12,10,8], rolledValues: [], rolledDice: [] }),
+    set({ step: 'books', draft: structuredClone(INITIAL_DRAFT), pointBuyRemaining: 27, rolledValues: [], rolledDice: [] }),
+}), {
+  name: 'creator-draft',
+  // Everything the wizard needs to put someone back exactly where they were,
+  // INCLUDING the dice: re-rolling on their behalf after a crash would quietly
+  // hand them different numbers than the ones they were assigning.
+  partialize: (s) => ({
+    step: s.step,
+    draft: s.draft,
+    pointBuyRemaining: s.pointBuyRemaining,
+    rolledValues: s.rolledValues,
+    rolledDice: s.rolledDice,
+  }),
+  // A draft written by an older build can be missing fields this one assumes.
+  // The creator already owns that problem for imported drafts, so reuse its
+  // answer rather than trusting whatever was on disk.
+  merge: (persisted, current) => {
+    const p = persisted as Partial<WizardState> | undefined;
+    if (!p?.draft) return current;
+    return { ...current, ...p, draft: { ...INITIAL_DRAFT, ...sanitizeCreatorDraft(p.draft) } };
+  },
 }));
 
 // DEV-only escape hatch for headless 3D-model review (scripts/hair-shot.mjs).

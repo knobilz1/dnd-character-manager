@@ -5,6 +5,7 @@ import { Badge } from '../../../components/ui';
 import { cn } from '../../../utils/cn';
 import { bookEnabled } from '../../../utils/bookEnabled';
 import { FlexibleAsiPicker } from './FlexibleAsiPicker';
+import { needsAsiChoice } from '../../../utils/racialAsi';
 import type { BookId, Race, CharacterGender } from '../../../types';
 import { BOOKS } from '../../../data/books';
 
@@ -23,6 +24,8 @@ export function StepRace() {
   );
 
   const gender = draft.appearance?.gender ?? 'male';
+  // Same predicate the Next button gates on, so the panel and the button can never disagree.
+  const asiOutstanding = needsAsiChoice(selected ?? undefined, draft.racialAbilityChoice);
 
   // `!r.hidden` withholds a race whose source is in doubt from the picker. It stays in ALL_RACES
   // so `getRace` resolves it and an existing character built as one still opens.
@@ -200,8 +203,19 @@ export function StepRace() {
                 `abilityScoreIncreases` is empty and it carries no `flexibleAsi`. Rendering the
                 heading unconditionally left all ten of them showing a title over nothing. */}
             {(selected.flexibleAsi || Object.keys(selected.abilityScoreIncreases).length > 0) && (
-              <div className="mb-4">
-                <h4 className="text-xs font-bold uppercase tracking-widest text-slate-400 mb-2">Ability Score Increases</h4>
+              // Unmade choices get a real amber panel, not just the picker's small label. This is
+              // the one thing on the step the player MUST act on, and it sits below the fold on a
+              // race with long trait text — quiet styling here is how characters reached the sheet
+              // with no racial increase at all.
+              <div className={cn('mb-4', asiOutstanding && 'border border-amber-500/60 bg-amber-950/20 rounded-lg p-3 -mx-1')}>
+                <h4 className="text-xs font-bold uppercase tracking-widest mb-2 flex items-center gap-2">
+                  <span className={asiOutstanding ? 'text-amber-200' : 'text-slate-400'}>Ability Score Increases</span>
+                  {asiOutstanding && (
+                    <span className="text-[10px] normal-case tracking-normal text-amber-300 border border-amber-600/60 rounded px-1.5 py-0.5">
+                      Required to continue
+                    </span>
+                  )}
+                </h4>
                 <div className="flex flex-wrap gap-2">
                   {selected.flexibleAsi
                     ? <FlexibleAsiPicker

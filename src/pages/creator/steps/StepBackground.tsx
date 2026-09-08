@@ -5,6 +5,7 @@ import { getClass } from '../../../data/classes';
 import { cn } from '../../../utils/cn';
 import { bookEnabled } from '../../../utils/bookEnabled';
 import { FlexibleAsiPicker } from './FlexibleAsiPicker';
+import { needsAsiChoice } from '../../../utils/racialAsi';
 import { BackgroundGenerator } from './BackgroundGenerator';
 import type { BackgroundCustom } from '../../../types';
 
@@ -22,6 +23,8 @@ export function StepBackground() {
   }
 
   const selected = available.find(b => b.id === draft.backgroundId);
+  // Same predicate the Next button gates on, so the panel and the button cannot disagree.
+  const asiOutstanding = needsAsiChoice(selected, draft.backgroundAbilityChoice);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -62,7 +65,13 @@ export function StepBackground() {
                 the species, so it has to be chosen here. 2014 and GGR backgrounds carry no
                 flexibleAsi and render nothing, which is correct: their race grants it instead. */}
             {selected.flexibleAsi && (
-              <div className="bg-slate-900 border border-amber-700/40 rounded-lg p-3 mb-4">
+              <div className={cn('bg-slate-900 rounded-lg p-3 mb-4 border',
+                asiOutstanding ? 'border-amber-500/60 bg-amber-950/20' : 'border-amber-700/40')}>
+                {asiOutstanding && (
+                  <p className="text-[10px] text-amber-300 border border-amber-600/60 rounded px-1.5 py-0.5 inline-block mb-2">
+                    Required to continue
+                  </p>
+                )}
                 <FlexibleAsiPicker
                   source={selected}
                   value={draft.backgroundAbilityChoice}
@@ -162,7 +171,22 @@ export function StepBackground() {
             />
 
             <div>
-              <label className="text-xs font-bold uppercase tracking-widest text-slate-400">Backstory</label>
+              {/* The backstory gets its own generator. The one above writes all six fields plus
+                  name and alignment, which is the wrong trade for a player who has just picked
+                  their traits by hand — pressing it threw that work away. This one writes this
+                  box and nothing else, and sends what they already wrote so the past it invents
+                  fits the character on screen rather than a different one. */}
+              <div className="flex items-center justify-between gap-3 flex-wrap mb-1">
+                <label className="text-xs font-bold uppercase tracking-widest text-slate-400">Backstory</label>
+                <BackgroundGenerator
+                  mode="backstory"
+                  race={getRace(draft.raceId ?? '')?.name ?? ''}
+                  characterClass={getClass(draft.classes?.[0]?.classId ?? '')?.name ?? ''}
+                  background={custom.name?.trim() || selected.name}
+                  existing={handWritten(draft, custom, selected.name)}
+                  onApply={g => setCustom({ backstory: g.backstory })}
+                />
+              </div>
               <textarea
                 value={custom.backstory ?? ''}
                 onChange={e => setCustom({ backstory: e.target.value })}
@@ -181,6 +205,31 @@ export function StepBackground() {
       </div>
     </div>
   );
+}
+
+/** Everything the player has already decided by hand, as labelled lines for the prompt.
+ *
+ *  Only non-empty fields go in: a blank Bond means "not decided", and sending "- Bond: " would
+ *  read to the model as a bond that is deliberately empty. The BACKGROUND name is always sent —
+ *  it is chosen by definition, and it is what stops a Criminal's backstory reading like a Sage's.
+ */
+function handWritten(
+  draft: { name?: string; alignment?: string },
+  custom: BackgroundCustom,
+  backgroundName: string,
+): string {
+  return ([
+    ['Character name', draft.name],
+    ['Alignment', draft.alignment],
+    ['Background', custom.name?.trim() || backgroundName],
+    ['Personality traits', custom.personalityTraits],
+    ['Ideal', custom.ideals],
+    ['Bond', custom.bonds],
+    ['Flaw', custom.flaws],
+  ] as const)
+    .filter(([, v]) => v?.trim())
+    .map(([label, v]) => `- ${label}: ${v!.trim()}`)
+    .join('\n');
 }
 
 /** A free-text trait box with the book's d8 table as one-click starting points. */

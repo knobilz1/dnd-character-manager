@@ -52,13 +52,21 @@ type Generated = Pick<BackgroundCustom, 'personalityTraits' | 'ideals' | 'bonds'
   & { name: string; alignment: string };
 
 export function BackgroundGenerator({
-  race, characterClass, background, onApply,
+  race, characterClass, background, onApply, mode = 'full', existing = '',
 }: {
   race: string;
   characterClass: string;
   background: string;
   onApply: (g: Generated) => void;
+  /** `backstory` writes ONE field and touches nothing else. The full generator overwrites six
+   *  fields plus name and alignment, which makes it the wrong button for a player who has
+   *  already picked their traits by hand and just wants the history under them. */
+  mode?: 'full' | 'backstory';
+  /** What the player has already written, as plain labelled lines. Sent as fixed facts so the
+   *  backstory explains the character on screen instead of arguing with it. */
+  existing?: string;
 }) {
+  const only = mode === 'backstory';
   const [open, setOpen] = React.useState(false);
   // Kept OUTSIDE the dialog's open state so closing and reopening doesn't wipe six answers.
   const [brief, setBrief] = React.useState<Brief>(EMPTY);
@@ -82,6 +90,7 @@ export function BackgroundGenerator({
     try {
       const g = await invoke<Generated>('generate_character_background', {
         brief: override ?? brief, race, class: characterClass, background,
+        existing, backstoryOnly: only,
       });
       setResult(g);
     } catch (e) {
@@ -100,31 +109,41 @@ export function BackgroundGenerator({
     <>
       <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
         <Sparkles size={14} className="mr-1.5" />
-        Generate a background
+        {only ? 'Write me a backstory' : 'Generate a background'}
       </Button>
 
-      <Dialog open={open} onClose={() => setOpen(false)} title="Generate a background" wide>
+      <Dialog
+        open={open}
+        onClose={() => setOpen(false)}
+        title={only ? 'Write a backstory' : 'Generate a background'}
+        wide
+      >
         {result ? (
           <div className="space-y-4">
             <div className="space-y-3">
               {/* Name and alignment lead, because they are the two the player has not seen the
                   creator ask for yet and the two most likely to be worth a Regenerate on their
-                  own — a background you like under a name you don't is still a no. */}
-              <div className="flex items-baseline justify-between gap-3 flex-wrap pb-2 border-b border-slate-700/60">
-                <p className="text-lg font-bold text-white">{result.name || <span className="text-slate-500">(unnamed)</span>}</p>
-                <p className="text-xs uppercase tracking-widest text-slate-400">{result.alignment}</p>
-              </div>
-              {([
-                ['Personality Traits', result.personalityTraits],
-                ['Ideal', result.ideals],
-                ['Bond', result.bonds],
-                ['Flaw', result.flaws],
-              ] as const).map(([label, text]) => (
-                <div key={label}>
-                  <p className="text-xs font-bold uppercase tracking-widest text-slate-400">{label}</p>
-                  <p className="text-sm text-slate-200">{text || <span className="text-slate-500">—</span>}</p>
-                </div>
-              ))}
+                  own — a background you like under a name you don't is still a no. In
+                  backstory-only mode none of this was asked for, so none of it is shown. */}
+              {!only && (
+                <>
+                  <div className="flex items-baseline justify-between gap-3 flex-wrap pb-2 border-b border-slate-700/60">
+                    <p className="text-lg font-bold text-white">{result.name || <span className="text-slate-500">(unnamed)</span>}</p>
+                    <p className="text-xs uppercase tracking-widest text-slate-400">{result.alignment}</p>
+                  </div>
+                  {([
+                    ['Personality Traits', result.personalityTraits],
+                    ['Ideal', result.ideals],
+                    ['Bond', result.bonds],
+                    ['Flaw', result.flaws],
+                  ] as const).map(([label, text]) => (
+                    <div key={label}>
+                      <p className="text-xs font-bold uppercase tracking-widest text-slate-400">{label}</p>
+                      <p className="text-sm text-slate-200">{text || <span className="text-slate-500">—</span>}</p>
+                    </div>
+                  ))}
+                </>
+              )}
               <div>
                 <p className="text-xs font-bold uppercase tracking-widest text-slate-400">Backstory</p>
                 <p className="text-sm text-slate-200 whitespace-pre-wrap leading-relaxed">{result.backstory}</p>
@@ -148,8 +167,9 @@ export function BackgroundGenerator({
               </Button>
             </div>
             <p className="text-[11px] text-slate-500">
-              Using it fills the five fields on this page, plus the name and alignment the last page
-              asks for — everything stays editable afterwards.
+              {only
+                ? 'Using it fills the Backstory box and nothing else — your traits, ideal, bond, flaw, name and alignment are left exactly as you set them.'
+                : 'Using it fills the five fields on this page, plus the name and alignment the last page asks for — everything stays editable afterwards.'}
             </p>
           </div>
         ) : (
@@ -159,6 +179,14 @@ export function BackgroundGenerator({
               ones — who wants you ruined, what you’d never tell the party, why you left when you
               did — get answered for you, out of these.
             </p>
+            {only && (
+              <p className="text-sm text-emerald-300/90 bg-emerald-950/20 border border-emerald-800/40 rounded-lg px-3 py-2">
+                This writes the <span className="font-bold">Backstory</span> box only.
+                {existing.trim()
+                  ? ' Whatever you have already written above is treated as fixed, and the backstory is written to fit it.'
+                  : ' Your traits, ideal, bond and flaw are left alone.'}
+              </p>
+            )}
 
             {QUESTIONS.map(q => (
               <div key={q.key}>
@@ -194,7 +222,7 @@ export function BackgroundGenerator({
             </div>
             <p className="text-[11px] text-slate-500">
               {answered
-                ? 'Generate uses your answers. Surprise me ignores them and invents the whole character.'
+                ? `Generate uses your answers. Surprise me ignores them and invents the ${only ? 'past on its own' : 'whole character'}.`
                 : 'Answer at least one question — or press Surprise me and let it invent everything.'}
             </p>
           </div>

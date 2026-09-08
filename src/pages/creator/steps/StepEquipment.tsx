@@ -29,7 +29,17 @@ export function StepEquipment() {
 
   const choices = draft.equipmentChoices ?? {};
   const takeGold = !!draft.equipmentTakeGold;
-  const [expandedPack, setExpandedPack] = React.useState<string | null>(null);
+  // A set, not a single key: players compare two packs side by side, and opening one
+  // used to close the other.
+  const [expandedPacks, setExpandedPacks] = React.useState<Set<string>>(() => new Set());
+
+  function togglePack(key: string) {
+    setExpandedPacks(prev => {
+      const next = new Set(prev);
+      if (!next.delete(key)) next.add(key);
+      return next;
+    });
+  }
 
   // Rebuild inventory whenever choices, takeGold, class, or background change. The builder
   // itself is shared with the random-character roll (utils/startingLoadout.ts) — it lived
@@ -50,9 +60,11 @@ export function StepEquipment() {
     }
 
     // Route background gold into currencies rather than leaving it as an inventory item.
-    const currentGP = draft.currencies?.gp ?? 0;
-    if (currentGP !== loadout.gp) {
-      updateDraft({ currencies: { cp: 0, sp: 0, ep: 0, gp: loadout.gp, pp: 0 } });
+    const cur = draft.currencies;
+    const sameCoin = !!cur && (Object.keys(loadout.coins) as (keyof typeof loadout.coins)[])
+      .every(k => (cur[k] ?? 0) === loadout.coins[k]);
+    if (!sameCoin) {
+      updateDraft({ currencies: loadout.coins });
     }
   }, [primaryClass?.classId, draft.backgroundId, JSON.stringify(choices), takeGold]);
 
@@ -131,14 +143,21 @@ export function StepEquipment() {
             const selectedIdx = choices[idx];
             return (
               <div key={idx} className="mb-5">
-                <h3 className="text-sm font-bold text-white mb-2">{choice.label}</h3>
+                <h3 className="text-sm font-bold text-white mb-2 flex items-center gap-2">
+                  {choice.label}
+                  {selectedIdx === undefined && (
+                    <span className="text-[10px] uppercase tracking-widest text-red-300 border border-red-700/50 bg-red-950/40 rounded px-1.5 py-0.5">
+                      Pick one
+                    </span>
+                  )}
+                </h3>
                 <div className="space-y-2">
                   {choice.options.map((opt, oIdx) => {
                     const selected = selectedIdx === oIdx;
                     const packItem = opt.items.find(it => it.category === 'pack');
                     const packKey = packItem ? `${idx}-${oIdx}` : null;
                     const packContents = packItem ? getPackContents(packItem.name) : null;
-                    const isExpanded = expandedPack === packKey;
+                    const isExpanded = !!packKey && expandedPacks.has(packKey);
                     return (
                       <div
                         key={oIdx}
@@ -152,7 +171,7 @@ export function StepEquipment() {
                           <p className="text-sm font-medium text-white">{opt.label}</p>
                           {packContents && (
                             <button
-                              onClick={e => { e.stopPropagation(); setExpandedPack(isExpanded ? null : packKey); }}
+                              onClick={e => { e.stopPropagation(); togglePack(packKey!); }}
                               className="text-[10px] text-slate-400 hover:text-emerald-300 border border-slate-600 hover:border-emerald-700 rounded px-1.5 py-0.5 shrink-0 transition-colors"
                             >
                               {isExpanded ? 'Hide' : 'Contents'}

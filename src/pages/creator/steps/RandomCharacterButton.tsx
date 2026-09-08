@@ -158,7 +158,7 @@ export function RandomCharacterButton() {
         equipmentChoices: r.equipmentChoices,
         equipmentTakeGold: false,
         inventory: loadout.inventory,
-        currencies: { cp: 0, sp: 0, ep: 0, gp: loadout.gp, pp: 0 },
+        currencies: loadout.coins,
         name: story.name?.trim() || `${raceName} ${className}`,
         alignment: story.alignment?.trim() || 'True Neutral',
         backgroundCustom: {

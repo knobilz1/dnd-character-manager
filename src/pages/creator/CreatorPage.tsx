@@ -4,6 +4,10 @@ import { ChevronLeft, ChevronRight, Check, X } from 'lucide-react';
 import { useCreatorStore } from '../../store/useCreatorStore';
 import { useLibraryStore } from '../../store/useLibraryStore';
 import { WIZARD_STEPS, STEP_LABELS, type WizardStep } from '../../types';
+import { getClassStartingEquipment } from '../../data/startingEquipment';
+import { getRace } from '../../data/races';
+import { getBackground } from '../../data/backgrounds';
+import { needsAsiChoice } from '../../utils/racialAsi';
 import { Button } from '../../components/ui';
 import { cn } from '../../utils/cn';
 
@@ -42,6 +46,15 @@ function blockedReason(step: WizardStep, draft: any): string | null {
   if (step === 'ability-scores' && !canAdvance(step, draft)) {
     return 'Assign a value to every ability score before continuing.';
   }
+  if (step === 'race' && draft.raceId && !canAdvance(step, draft)) {
+    return 'This race lets you choose where its ability increase goes — assign every +N above.';
+  }
+  if (step === 'background' && draft.backgroundId && !canAdvance(step, draft)) {
+    return 'PHB 2024 puts the ability increase on the background — assign every +N above.';
+  }
+  if (step === 'equipment' && !canAdvance(step, draft)) {
+    return 'Pick one option from every equipment choice before continuing.';
+  }
   return null;
 }
 
@@ -49,11 +62,20 @@ function blockedReason(step: WizardStep, draft: any): string | null {
 export function canAdvance(step: WizardStep, draft: any): boolean {
   switch (step) {
     case 'books': return draft.enabledBooks.length > 0;
-    case 'race': return !!draft.raceId;
+    // A flexible-ASI race (Tasha's onward, plus Variant Human) carries an EMPTY
+    // abilityScoreIncreases — the numbers live on the character. Walking past this step without
+    // assigning them produced a character whose race granted +0 to everything, and the only
+    // sign was a small amber "choice required" on a panel the player had already scrolled past.
+    case 'race': return !!draft.raceId
+      && !needsAsiChoice(getRace(draft.raceId), draft.racialAbilityChoice);
     case 'class': return !!draft.classes?.length && draft.classes[0].level >= 1;
     case 'subclass': return true; // subclass might not be available yet
     case 'class-options': return true;
-    case 'background': return !!draft.backgroundId;
+    // PHB 2024 moved the ability increase off the species and onto the background, in the same
+    // flexible shape — so this step owes the same gate the race step does. Without it a 2024
+    // character reached the sheet with NO increase from either source.
+    case 'background': return !!draft.backgroundId
+      && !needsAsiChoice(getBackground(draft.backgroundId), draft.backgroundAbilityChoice);
     // `baseAbilityScores` is always present — INITIAL_DRAFT seeds it, and rolling
     // deliberately ZEROES all six so the player can assign the rolled values. So
     // the old `!!draft.baseAbilityScores` was permanently true, and a player who
@@ -68,7 +90,17 @@ export function canAdvance(step: WizardStep, draft: any): boolean {
     case 'skills': return true;
     case 'feats': return true;
     case 'spells': return true;
-    case 'equipment': return true;
+    // Every choice group needs a pick. Leaving one unanswered used to be legal and
+    // silently dropped that group's gear, so a Fighter could arrive with no weapon at
+    // all. Taking the gold instead skips the groups entirely, so it skips the gate.
+    case 'equipment': {
+      if (draft.equipmentTakeGold) return true;
+      const classId = draft.classes?.[0]?.classId;
+      const eq = classId ? getClassStartingEquipment(classId) : undefined;
+      if (!eq) return true; // no data for this class -> nothing to answer
+      const picks = draft.equipmentChoices ?? {};
+      return eq.choices.every((_, idx) => typeof picks[idx] === 'number');
+    }
     case 'review': return !!(draft.name?.trim());
     default: return true;
   }

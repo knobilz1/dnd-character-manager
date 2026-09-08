@@ -103,7 +103,25 @@ fn brief_line(label: &str, value: &str) -> String {
 }
 
 /// Pure, so the prompt can be asserted in tests without running a model.
-pub fn build_prompt(brief: &BackgroundBrief, race: &str, class: &str, background: &str) -> String {
+///
+/// `existing` and `backstory_only` are the two things the Background step's second entry point needs.
+///
+/// `existing` is what the player has already written by HAND — their traits, ideal, bond, flaw,
+/// name, alignment. A player who picked those and then asks only for a backstory is asking for a
+/// past that explains the character they already built, so those lines go in as fixed facts. Left
+/// empty they are simply absent, which is the questionnaire's original behaviour.
+///
+/// `backstory_only` drops name/alignment/traits from the ask entirely. Generating them and then
+/// throwing them away would both spend the model's attention on text nobody reads and invite it
+/// to write a backstory that argues for the ideal it just invented rather than the one on screen.
+pub fn build_prompt_opts(
+    brief: &BackgroundBrief,
+    race: &str,
+    class: &str,
+    background: &str,
+    existing: &str,
+    backstory_only: bool,
+) -> String {
     // "Surprise me" sends nothing at all. Six lines of "(not answered)" read as six failures and
     // pull the model toward hedging; saying plainly that inventing it IS the job gets a character
     // with opinions instead of one assembled from the safest option in each slot.
@@ -124,6 +142,44 @@ pub fn build_prompt(brief: &BackgroundBrief, race: &str, class: &str, background
         who.push_str(&format!("- Background: {} (their background's mechanics are already chosen; write fiction that fits it)\n", background.trim()));
     }
 
+    // The player's own words about their own character outrank anything the model would invent,
+    // so they sit directly under the mechanics and are labelled as settled rather than suggested.
+    let already = if existing.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nALREADY WRITTEN BY THE PLAYER — THESE ARE FIXED\nTreat every line as true and write \
+a past that EARNS it. Do not contradict any of it, do not replace it, and do not quote it back \
+as a list — the backstory should read like the history these lines came out of.\n{}\n",
+            existing.trim()
+        )
+    };
+
+    let output = if backstory_only {
+        "- Write ONLY the backstory: 150-250 words. The player is writing their own name, \
+alignment, personality traits, ideal, bond and flaw by hand — do not invent replacements and do \
+not restate theirs as a list.
+- Do NOT annotate or label anything — no \"(Bittersweet)\", no question numbers. This goes \
+straight onto a character sheet and is read as the character's own words.
+
+Reply with ONLY a JSON object, no prose around it, no code fence:
+{\"backstory\": \"...\"}"
+    } else {
+        "- Backstory: 150-250 words. The four trait fields: ONE sentence each, in the player's \
+voice, the way the Player's Handbook writes them.
+- Do NOT annotate or label any field — no \"(Bittersweet)\", no \"(Ideal)\", no question numbers. \
+These go straight onto a character sheet and are read as the character's own words.
+- NAME them. A name that belongs to this species and this world, that a table can say out loud \
+every week, and that matches the person you just wrote. Use the same name the backstory uses.
+- Give them an ALIGNMENT, exactly one of: Lawful Good, Neutral Good, Chaotic Good, Lawful \
+Neutral, True Neutral, Chaotic Neutral, Lawful Evil, Neutral Evil, Chaotic Evil. Pick the one \
+their history actually argues for, not the safest one.
+
+Reply with ONLY a JSON object, no prose around it, no code fence:
+{\"name\": \"...\", \"alignment\": \"...\", \"personalityTraits\": \"...\", \"ideals\": \"...\", \
+\"bonds\": \"...\", \"flaws\": \"...\", \"backstory\": \"...\"}"
+    };
+
     format!(
         "You are writing a Dungeons & Dragons 5e character's background for the player who will \
 play them. Write it to be USED at a table: a DM should be able to read it once and immediately \
@@ -132,7 +188,7 @@ have three things to do with it.
 WHAT THE PLAYER TOLD YOU
 {brief}{freehand}
 WHO THEY ARE MECHANICALLY
-{who}
+{who}{already}
 ANSWER THESE EIGHT QUESTIONS YOURSELF, FROM WHAT THE PLAYER SAID. Do not ask the player any of \
 them and do not print them or their answers as a list — they are the skeleton the writing hangs \
 on, and every one of them must be visible in the finished text.
@@ -147,19 +203,7 @@ already a legend. Small, specific and personal beats epic.
 - Respect anything the player said they want or do not want. If they named another party member, \
 question 7 must use that character by name.
 - Write in second person (\"you\"), the way a background reads on a sheet.
-- Backstory: 150-250 words. The four trait fields: ONE sentence each, in the player's voice, the \
-way the Player's Handbook writes them.
-- Do NOT annotate or label any field — no \"(Bittersweet)\", no \"(Ideal)\", no question numbers. \
-These go straight onto a character sheet and are read as the character's own words.
-- NAME them. A name that belongs to this species and this world, that a table can say out loud \
-every week, and that matches the person you just wrote. Use the same name the backstory uses.
-- Give them an ALIGNMENT, exactly one of: Lawful Good, Neutral Good, Chaotic Good, Lawful \
-Neutral, True Neutral, Chaotic Neutral, Lawful Evil, Neutral Evil, Chaotic Evil. Pick the one \
-their history actually argues for, not the safest one.
-
-Reply with ONLY a JSON object, no prose around it, no code fence:
-{{\"name\": \"...\", \"alignment\": \"...\", \"personalityTraits\": \"...\", \"ideals\": \"...\", \
-\"bonds\": \"...\", \"flaws\": \"...\", \"backstory\": \"...\"}}",
+{output}",
         brief = format!(
             "{}{}{}{}{}{}",
             brief_line("Campaign or setting", &brief.campaign),
@@ -177,7 +221,9 @@ and make every part of it point at the same character. A vague answer is the onl
             ""
         },
         who = if who.is_empty() { "- (not chosen yet)\n".to_string() } else { who },
+        already = already,
         questions = HIDDEN_QUESTIONS,
+        output = output,
     )
 }
 
@@ -218,9 +264,16 @@ pub fn parse_reply(reply: &str) -> Result<GeneratedBackground, String> {
 #[tauri::command]
 pub async fn generate_character_background(
     brief: BackgroundBrief, race: String, class: String, background: String,
+    // Both optional so the existing callers — the questionnaire and "Make one for me" — keep
+    // working untouched; only the Backstory field's own button sends them.
+    existing: Option<String>, backstory_only: Option<bool>,
 ) -> Result<GeneratedBackground, String> {
     tokio::task::spawn_blocking(move || {
-        let prompt = build_prompt(&brief, &race, &class, &background);
+        let prompt = build_prompt_opts(
+            &brief, &race, &class, &background,
+            existing.as_deref().unwrap_or(""),
+            backstory_only.unwrap_or(false),
+        );
         let reply = crate::local_llm::ask_ingest_once(prompt, Some("opus"), true)?;
         parse_reply(&reply)
     })
@@ -231,6 +284,11 @@ pub async fn generate_character_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The questionnaire's own call: no hand-written lines, every field wanted.
+    fn build_prompt(brief: &BackgroundBrief, race: &str, class: &str, background: &str) -> String {
+        build_prompt_opts(brief, race, class, background, "", false)
+    }
 
     fn brief() -> BackgroundBrief {
         BackgroundBrief {
@@ -298,6 +356,35 @@ mod tests {
         let mut b = BackgroundBrief::default();
         b.tone = "grim".into();
         assert!(!build_prompt(&b, "", "", "").contains("surprise them"));
+    }
+
+    /// Backstory-only is asked for from the Backstory field itself, next to traits the player has
+    /// already written. Leaking the name/alignment/trait instructions into that ask is how you get
+    /// a backstory that argues for an ideal the player never chose.
+    #[test]
+    fn backstory_only_drops_the_fields_the_player_is_writing_by_hand() {
+        let p = build_prompt_opts(&brief(), "Elf", "Rogue", "Criminal", "", true);
+        assert!(p.contains("Write ONLY the backstory"));
+        assert!(p.contains("{\"backstory\": \"...\"}"));
+        for gone in ["NAME them", "Give them an ALIGNMENT", "personalityTraits"] {
+            assert!(!p.contains(gone), "backstory-only prompt still asks for {gone:?}");
+        }
+        // The eight questions and the player's answers are still the whole point of the feature.
+        assert!(p.contains("Who raised them") && p.contains("Curse of Strahd"));
+    }
+
+    /// Traits the player typed are facts about their character, not suggestions. A backstory that
+    /// contradicts the bond on the same page is worse than no backstory.
+    #[test]
+    fn hand_written_lines_reach_the_model_as_fixed() {
+        let existing = "- Bond: I owe Mira my life\n- Flaw: I cannot walk past a wager";
+        let p = build_prompt_opts(&brief(), "Elf", "Rogue", "Criminal", existing, true);
+        assert!(p.contains("ALREADY WRITTEN BY THE PLAYER"));
+        assert!(p.contains("I owe Mira my life") && p.contains("cannot walk past a wager"));
+        assert!(p.contains("Do not contradict any of it"));
+
+        // Absent by default: the questionnaire must not grow a heading over nothing.
+        assert!(!build_prompt(&brief(), "Elf", "Rogue", "Criminal").contains("ALREADY WRITTEN"));
     }
 
     /// Alignment lands in a Select built from these exact nine strings — a near-miss renders as no
