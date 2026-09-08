@@ -233,14 +233,20 @@ export function battleLogStatusText(log: BattleLog): string {
  *  `speaker` is set when the line came from a specific player's own device
  *  (via the "Talk to DM" button on their character sheet) rather than the
  *  DM Console's own shared mic.
- *  `planCheckIn`, when set, is the module's campaign-arc plan text (see
- *  campaign.rs's read_campaign_plan) — deliberately NOT a standing CLAUDE.md
- *  import, since that gets reprocessed on every single turn even mid-session
- *  (confirmed live: editing CLAUDE.md and resuming picks up the edit next
- *  turn). The plan is high-level pacing/NPC/foreshadowing guidance, not
- *  something that needs re-reading every line, so DMConsolePage only passes
- *  it here periodically (first turn of a sitting, right after a chapter
- *  change, and every few turns otherwise) instead of every turn.
+ *  `planCheckIn`, when set, is a SHORT private directive about the campaign
+ *  arc — what needs attention in pacing, which threads have gone quiet, what to
+ *  foreshadow — produced by campaign.rs's `run_plan_check`. It is deliberately
+ *  NOT a standing CLAUDE.md import, since that gets reprocessed on every single
+ *  turn even mid-session (confirmed live: editing CLAUDE.md and resuming picks
+ *  up the edit next turn); this is pacing guidance, not something that needs
+ *  re-reading every line, so DMConsolePage passes it periodically (first turn of
+ *  a sitting, right after a chapter change, every few turns otherwise).
+ *  It used to be the module's whole arc plan text, injected on the same turn
+ *  that was bumped to `medium` effort so the DM could reconcile it live. That
+ *  bump threw away the prompt cache every time (dm.rs's build_claude_args has
+ *  the numbers), so the reconciling moved to a separate session-less call and
+ *  what arrives here now is its CONCLUSION — a fraction of the tokens, already
+ *  thought about, and one turn behind rather than holding the table up.
  *  `battleMode` is the campaign's positioning style (see dmActions.ts's
  *  BattleMode / campaign.rs's battle_mode) — sent every turn as a one-liner so
  *  the DM narrates placement the way this table plays, and knows the mode the

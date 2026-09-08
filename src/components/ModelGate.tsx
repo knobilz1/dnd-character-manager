@@ -39,6 +39,22 @@ import { useSettingsStore } from '../store/useSettingsStore';
  */
 const confirmed = new Set<string>();
 
+/** claude_usage.rs's UsageSnapshot. `null` = not knowable (signed out, offline,
+ *  or the undocumented endpoint changed) — never read that as "plenty left". */
+export type UsageSnapshot = {
+  kind: string;
+  percent: number;
+  severity: string;
+  resets_at: string;
+  /** Worth showing a banner for. Decided in claude_usage.rs — the same rule in
+   *  two languages is exactly the drift these flags exist to prevent. */
+  warn: boolean;
+  /** Past the point where Claude should be spent on this — 90% of the 5-hour
+   *  session window, 95% of a weekly one. Decided in claude_usage.rs so the
+   *  console and the backend cannot hold different thresholds. */
+  should_fall_back: boolean;
+};
+
 type GateState = {
   /** Set while the "no AI helper" question is up. */
   asking: boolean;
@@ -50,6 +66,13 @@ type GateState = {
   ask: (intent: string) => void;
   openConnect: () => void;
   close: () => void;
+  /** The limit worth warning about, or null. */
+  usage: UsageSnapshot | null;
+  setUsage: (u: UsageSnapshot | null) => void;
+  /** Which reset time the user has already waved away, so one dismissal covers
+   *  the whole window instead of the banner returning on the next AI action. */
+  dismissedFor: string | null;
+  dismissUsage: () => void;
 };
 
 export const useModelGate = create<GateState>((set) => ({
@@ -57,6 +80,10 @@ export const useModelGate = create<GateState>((set) => ({
   connecting: false,
   intent: null,
   ask: (intent) => set({ asking: true, intent }),
+  usage: null,
+  setUsage: (usage) => set({ usage }),
+  dismissedFor: null,
+  dismissUsage: () => set((st) => ({ dismissedFor: st.usage?.resets_at ?? null })),
   openConnect: () => set({ asking: false, connecting: true }),
   close: () => {
     // Anyone who just had the panel open may have signed in, installed
@@ -121,9 +148,95 @@ export async function aiHelperReady(): Promise<boolean> {
  *   if (!(await requireAi('import a module'))) return;
  */
 export async function requireAi(intent: string): Promise<boolean> {
-  if (await aiHelperReady()) return true;
+  if (await aiHelperReady()) {
+    // Fire and forget, deliberately: the answer is only a warning, so nothing
+    // should wait on it and nothing should fail because of it. This is the one
+    // chokepoint every AI action in the app already passes through, which is
+    // why the check lives here instead of in a polling loop — the app finds out
+    // exactly when it matters and never otherwise.
+    void refreshClaudeUsage();
+    return true;
+  }
   useModelGate.getState().ask(intent);
   return false;
+}
+
+/**
+ * Ask how much of the Claude subscription is left.
+ *
+ * Only meaningful for Claude — a local model has no quota and the other CLIs
+ * report theirs nowhere we can read. Cached backend-side for two minutes, so
+ * calling this on every AI action costs one ~250ms request per two minutes and
+ * NO tokens: it is an account-metadata GET, not a model call.
+ *
+ * Checks BOTH engine settings. They are separate (see useSettingsStore), so a
+ * table running its turns on Gemini while every import, digest and generated
+ * backstory still goes to Claude is a normal setup — and reading only
+ * `dmProvider` would leave exactly that person unwarned.
+ */
+export async function refreshClaudeUsage(): Promise<void> {
+  const s = useSettingsStore.getState();
+  if (s.dmProvider !== 'claude' && s.ingestionProvider !== 'claude') {
+    useModelGate.getState().setUsage(null);
+    return;
+  }
+  try {
+    const snap = await invoke<UsageSnapshot | null>('claude_usage');
+    useModelGate.getState().setUsage(snap);
+  } catch {
+    // Undocumented endpoint. Losing the warning is acceptable; losing the
+    // action that was about to run is not.
+  }
+}
+
+const LIMIT_LABELS: Record<string, string> = {
+  session: 'session limit (5 hours)',
+  weekly_all: 'weekly limit',
+  weekly_opus: 'weekly Opus limit',
+  weekly_sonnet: 'weekly Sonnet limit',
+  overage: 'usage credits',
+};
+
+/** "resets Tue 10:00" from an ISO string — local time, because a UTC timestamp
+ *  is not an answer to "how long do I have". */
+function resetPhrase(iso: string): string {
+  const d = new Date(iso);
+  if (!iso || Number.isNaN(d.getTime())) return '';
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return sameDay ? ` · resets ${time}` : ` · resets ${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;
+}
+
+/** The warning strip. Rendered by `<ModelGate />`, so it reaches every page. */
+function UsageWarning() {
+  const { usage, dismissedFor, dismissUsage } = useModelGate();
+  if (!usage?.warn || dismissedFor === usage.resets_at) return null;
+  const label = LIMIT_LABELS[usage.kind] ?? usage.kind.replace(/_/g, ' ');
+  return (
+    <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-[70] max-w-lg w-[calc(100%-1.5rem)]
+                    bg-amber-950/90 border border-amber-600/60 rounded-xl px-4 py-2.5 shadow-lg backdrop-blur-sm
+                    flex items-start gap-3">
+      <span className="text-amber-300 text-sm leading-none mt-0.5">⚠</span>
+      <div className="min-w-0 flex-1">
+        <p className="text-sm text-amber-100">
+          Claude is at <span className="font-bold">{Math.round(usage.percent)}%</span> of its {label}
+          <span className="text-amber-300/80">{resetPhrase(usage.resets_at)}</span>.
+        </p>
+        <p className="text-xs text-amber-300/70 mt-0.5">
+          If it runs out mid-session, turns switch to your other engine automatically — but that engine
+          won&rsquo;t have tonight&rsquo;s conversation, so finish anything important first.
+        </p>
+      </div>
+      <button
+        onClick={dismissUsage}
+        className="text-amber-400/70 hover:text-amber-100 text-lg leading-none shrink-0"
+        aria-label="Dismiss usage warning"
+      >
+        ×
+      </button>
+    </div>
+  );
 }
 
 /** Rendered once, at app level. */
@@ -133,6 +246,8 @@ export function ModelGate() {
 
   return (
     <>
+      <UsageWarning />
+
       <Dialog open={asking} onClose={close} title="No AI helper connected">
         <p className="text-sm text-slate-300">
           {intent ? <>Tavern Sheet needs an AI helper to {intent}.</> : <>Tavern Sheet needs an AI helper for this.</>}

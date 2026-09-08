@@ -742,6 +742,23 @@ pub fn looks_too_long(err: &str) -> bool {
 }
 
 pub fn ask_ingest_once(prompt: String, claude_model: Option<&str>, expect_json: bool) -> Result<String, String> {
+    // Skip Claude BEFORE it runs out, not after. Ingestion has always recovered
+    // from a limit (the arm below), but recovery costs a failed call per chunk
+    // and the digest walks a whole transcript — so a limit reached at chunk 3 of
+    // 40 used to mean 37 wasted round trips before the work finished elsewhere.
+    // Cached-only: never a network call on this path.
+    if crate::claude_usage::should_fall_back_now() && !ingest_config().lock().unwrap().use_local {
+        if let Some(other) = ingestion_reviewers()
+            .into_iter()
+            .find(|c| crate::dm::engine_can_carry(*c, prompt.chars().count()))
+        {
+            crate::maplog::log(
+                "INGESTION PRE-EMPTED",
+                &format!("Claude is near its usage limit — routing to {}", other.label()),
+            );
+            return ask_subscription_ingest_once(other, &prompt, None, None);
+        }
+    }
     match ask_ingest_inner(prompt.clone(), claude_model, expect_json) {
         Ok(text) => Ok(text),
         Err(e) if looks_rate_limited(&e) || looks_signed_out(&e) || looks_too_long(&e) => {
@@ -1308,7 +1325,7 @@ pub async fn ask_dm_local(
         trim_history(entry, history_limit_turns);
         drop(locked);
 
-        Ok(DmReply { text: reply_text, session_id: Some(sid) })
+        Ok(DmReply::plain(reply_text, Some(sid)))
     })
     .await
     .map_err(|e| format!("Local DM task failed: {e}"))?

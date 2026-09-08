@@ -1,3 +1,4 @@
+mod claude_usage;
 mod background_gen;
 mod campaign;
 mod cli_provider;
@@ -38,7 +39,9 @@ pub fn run() {
       oauth::get_fresh_access_token,
       oauth::clear_google_token,
       background_gen::generate_character_background,
+      claude_usage::claude_usage,
       dm::ask_dm,
+      dm::dm_fallback_engine,
       dm::ask_dm_engine,
       dm::warmup_dm_session,
       dm::check_claude_auth,
@@ -121,6 +124,7 @@ pub fn run() {
       campaign::set_active_module,
       campaign::set_current_chapter,
       campaign::read_campaign_plan,
+      campaign::run_plan_check,
       campaign::resolve_chapter_section,
       campaign::read_cached_session_plan,
       campaign::suggest_session_plan,

@@ -82,6 +82,17 @@ impl CliEngine {
         }
     }
 
+    /// The exact string the frontend persists and `from_setting` parses back —
+    /// so a value this side sends the console round-trips instead of becoming
+    /// Claude via the unrecognised-input arm.
+    pub fn setting_value(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Gemini => "gemini",
+        }
+    }
+
     /// Executable stems to look for on PATH, most-preferred first. On Windows a
     /// real `.exe` is preferred over an npm `.cmd` shim because it can be
     /// spawned directly, sidestepping cmd.exe's quoting rules — the bug that

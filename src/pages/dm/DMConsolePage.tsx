@@ -26,7 +26,7 @@ import { disputedCells } from '../../utils/boardCrossCheck';
 import { battleMapToPngDataUrl, battleMapFloorsToPngs, battleMapToPdfBytes, parseBattleMapFloors, parseCellRefToken, floorStairLinks, preloadBattleTileSprites, preloadResolvedTileArt, setActiveTileStyle, type MapTileArt, type MapTerrain, type FloorStairLink } from '../../utils/battleMapRender';
 import { listTableCameras, captureTableFrame, coarsePhotoWarning, type TableCamera } from '../../utils/tableCamera';
 import { ModelConnectionSettings } from '../../components/ModelConnection';
-import { requireAi } from '../../components/ModelGate';
+import { requireAi, useModelGate } from '../../components/ModelGate';
 import type { TileStyleId } from '../../utils/battleMapRender';
 import { TILE_STYLES } from '../../data/tileStyles';
 import { startRecording, stopAndTranscribe, warmupSTT, previewVoice, stopSpeaking, prepareSpeech, playPrepared, discardPrepared, listAudioOutputDevices, testAudioOutputDevice, audioOutputSelectionSupported } from '../../utils/dmSpeech';
@@ -471,6 +471,20 @@ interface MapCard {
 }
 
 /** What `read_table_positions` returns — mirrors campaign.rs's BoardRead. */
+/** dm.rs's DmReply. `engine` and `notice` are present ONLY when a turn was
+ *  answered by a different engine than the one asked — today that means Claude
+ *  hit its usage limit and the turn failed over. */
+const ENGINE_NAMES: Record<string, string> = {
+  gemini: 'Gemini', codex: 'Codex', local: 'your local model', claude: 'Claude',
+};
+
+interface DmReply {
+  text: string;
+  session_id?: string;
+  engine?: string;
+  notice?: string;
+}
+
 interface BoardReadResult {
   minis: Array<{ cell: string; description: string }>;
   seen: number;
@@ -909,7 +923,18 @@ export function DMConsolePage() {
       message.includes('CLAUDE_NOT_INSTALLED') ||
       message.includes("Couldn't start Claude Code") ||
       message.includes('failed writing prompt') ||
-      message.includes('pipe has been ended')
+      message.includes('pipe has been ended') ||
+      // An EXPIRED sign-in. This list used to cover only "can't launch the CLI"
+      // faults, so a token that had simply run out fell straight through as a
+      // generic failure: the turn died with "Claude gave an error", the
+      // reconnect flow never opened, and `claude auth status` — which answers
+      // "do credentials exist?", not "do they work?" — kept reporting
+      // loggedIn:true, so EngineAccounts showed a tick and hid the Sign in
+      // button. Measured 2026-09-06 with a token 13 days expired: every Claude
+      // feature was down with no route to the fix inside the app.
+      message.includes('OAuth access token has expired') ||
+      message.includes('Failed to authenticate') ||
+      /401/.test(message)
     );
   }
 
@@ -1258,7 +1283,16 @@ export function DMConsolePage() {
   const [standingText, setStandingText] = React.useState('');
   const [standingResult, setStandingResult] = React.useState<string | null>(null);
 
-  const sessionIdRef = React.useRef<string | undefined>(undefined);
+  // Keyed by ENGINE, not one id for the night. A `claude` session id is
+  // meaningless to `agy`, so when a turn fails over (dm.rs's ask_dm, on a usage
+  // limit) its id must not overwrite Claude's — otherwise the next Claude turn
+  // resumes a conversation that engine never had, and the whole session's
+  // continuity is gone rather than just the borrowed turn's.
+  const sessionIdsRef = React.useRef<Record<string, string | undefined>>({});
+  const sessionIdRef = {
+    get current() { return sessionIdsRef.current[live.current.dmProvider]; },
+    set current(v: string | undefined) { sessionIdsRef.current[live.current.dmProvider] = v; },
+  };
   const processingRef = React.useRef(false);
   const queueRef = React.useRef<PlayerTurn[]>([]);
   // dm-player-turn's listener is registered once (mount) and would otherwise
@@ -1288,6 +1322,21 @@ export function DMConsolePage() {
   // Holds a past session's full verbatim record between the turn the DM asks
   // for it (recallSession dm-action) and the next turn, where buildTurnPrompt
   // injects it once and clears this. Null the vast majority of the time.
+  /** The campaign-arc directive produced by the LAST plan check, waiting to ride
+   *  into the next turn as `planCheckIn`. One-shot, same discipline as the
+   *  recalled-* refs below: read when the prompt is built, cleared only once the
+   *  engine has actually taken it.
+   *
+   *  The check-in used to happen INSIDE the turn, by bumping that one call to
+   *  `medium` effort. Measured: changing effort mid-session invalidates the
+   *  prompt cache outright — that turn read 0 cached tokens and rewrote the
+   *  whole ~58k prefix, ~14x a neighbouring turn (see dm.rs's build_claude_args).
+   *  So the arc pass now runs as a separate session-less call (run_plan_check)
+   *  that can think as hard as it likes without touching this session's cache,
+   *  and its answer arrives a turn later instead of holding the table up. */
+  const pendingPlanDirectiveRef = React.useRef<string | null>(null);
+  /** Guards against stacking arc passes if one outlives the check interval. */
+  const planCheckInFlightRef = React.useRef(false);
   const pendingRecalledSessionRef = React.useRef<{ id: string; record: string } | null>(null);
   // Same one-shot pattern for a battle map the DM asked to pull up (recallMap
   // dm-action) — the full spec is injected into the next turn once, then cleared.
@@ -1842,7 +1891,7 @@ export function DMConsolePage() {
    *  a module switch would inject the PREVIOUS module's arc plan alongside the
    *  new module's chapter text, and a freshly-created campaign would go its
    *  entire first session with an empty ref (which also suppresses check-ins
-   *  outright, since dueForPlanCheck requires non-empty text).
+   *  outright, since the check-in only fires on non-empty text).
    *  Takes the id explicitly rather than reading activeCampaignId, so callers
    *  that already captured an id can't race a campaign switch into writing some
    *  other campaign's plan into the ref. */
@@ -2381,7 +2430,9 @@ export function DMConsolePage() {
    *  see dm.rs's build_claude_args doc comment for the live measurements
    *  behind this); local models have no equivalent knob, so it's ignored on
    *  that path rather than plumbed through to ask_dm_local. */
-  async function callDm(prompt: string, sessionId: string | undefined, campaignId: string | undefined, effort: 'low' | 'medium') {
+  async function callDm(
+    prompt: string, sessionId: string | undefined, campaignId: string | undefined, effort: 'low' | 'medium',
+  ): Promise<DmReply> {
     // Engine + local-model settings are read through the ref/getState, never
     // the captured state. A remote player's turn arrives on the `dm-player-turn`
     // listener, which is registered ONCE at mount → drainQueue → runTurn →
@@ -2392,7 +2443,7 @@ export function DMConsolePage() {
     const provider = live.current.dmProvider;
     if (provider === 'local') {
       const s = useSettingsStore.getState();
-      return invoke<{ text: string; session_id?: string }>('ask_dm_local', {
+      return invoke<DmReply>('ask_dm_local', {
         prompt,
         sessionId,
         campaignId,
@@ -2406,11 +2457,58 @@ export function DMConsolePage() {
     // their turns arrive whole; that's a real downgrade, said plainly in the UI
     // rather than hidden.
     if (provider === 'codex' || provider === 'gemini') {
-      return invoke<{ text: string; session_id?: string }>('ask_dm_engine', {
+      return invoke<DmReply>('ask_dm_engine', {
         engine: provider, prompt, sessionId, campaignId, effort,
       });
     }
-    return invoke<{ text: string; session_id?: string }>('ask_dm', { prompt, sessionId, campaignId, effort });
+
+    // Claude is near its limit — move BEFORE it runs out rather than after.
+    // dm.rs still fails over reactively if a limit lands without warning, but by
+    // then the turn has already failed in front of the table, and the borrowed
+    // engine starts cold either way. Doing it here costs nothing extra: the
+    // snapshot was refreshed by requireAi at the top of this turn.
+    const usage = useModelGate.getState().usage;
+    if (usage?.should_fall_back) {
+      const alt = await pickFallbackEngine(prompt);
+      if (alt) {
+        const reply = alt === 'local'
+          ? await invoke<DmReply>('ask_dm_local', {
+              prompt,
+              sessionId: sessionIdsRef.current.local,
+              campaignId,
+              baseUrl: useSettingsStore.getState().localLlmBaseUrl,
+              model: useSettingsStore.getState().localLlmModel,
+              historyLimitTurns: useSettingsStore.getState().localLlmHistoryTurns,
+            })
+          : await invoke<DmReply>('ask_dm_engine', {
+              engine: alt, prompt, sessionId: sessionIdsRef.current[alt], campaignId, effort,
+            });
+        return {
+          ...reply,
+          engine: alt,
+          notice: reply.notice ?? `Claude is at ${Math.round(usage.percent)}% of its limit, so this turn `
+            + `went to ${ENGINE_NAMES[alt] ?? alt} to keep the rest of the session alive. It does not have `
+            + `tonight's conversation — it is working from the campaign notes — so remind it of anything `
+            + `that happened in the last few turns.`,
+        };
+      }
+      // Nothing else is connected. Claude until it genuinely stops is better than
+      // refusing the turn, and dm.rs reports the limit plainly when it lands.
+    }
+    return invoke<DmReply>('ask_dm', { prompt, sessionId, campaignId, effort });
+  }
+
+  /** Gemini, then Codex, then a configured local model — in that order, limited
+   *  to what is actually connected. The two CLIs are chosen in Rust (it is what
+   *  knows which binaries resolve, and whether one can carry a prompt this long);
+   *  local is chosen here because its server address, model and session history
+   *  live in the frontend's settings. */
+  async function pickFallbackEngine(prompt: string): Promise<'gemini' | 'codex' | 'local' | null> {
+    const cli = await invoke<string | null>('dm_fallback_engine', { promptChars: prompt.length })
+      .catch(() => null);
+    if (cli === 'gemini' || cli === 'codex') return cli;
+    const s = useSettingsStore.getState();
+    return s.localLlmBaseUrl.trim() && s.localLlmModel.trim() ? 'local' : null;
   }
 
   /** Runs one full turn through the configured DM engine and speaks the
@@ -2474,7 +2572,36 @@ export function DMConsolePage() {
     const interruption = interruptedTurnRef.current ?? undefined;
     interruptedTurnRef.current = null;
     try {
-      const dueForPlanCheck = !!campaignPlanRef.current && turnsSincePlanCheckRef.current >= PLAN_CHECK_INTERVAL;
+      // Due for an arc check-in? Fire it in the BACKGROUND and let its directive
+      // ride into a later turn — never await it here.
+      //
+      // The double-fire guard is planCheckInFlightRef, NOT the counter. The
+      // counter is only cleared once a check actually comes back, so a CLI
+      // error, an expired login or a timeout leaves the interval unsatisfied and
+      // the next turn simply tries again. Clearing it on firing instead would
+      // cost that check outright and put the next one 8 turns away, with nothing
+      // surfaced anywhere — and arc guidance quietly ceasing isn't visible at the
+      // table until the story has already drifted. (The Rust side logs the
+      // failure too; see dm.rs's log_call_failure.)
+      if (!!campaignPlanRef.current && turnsSincePlanCheckRef.current >= PLAN_CHECK_INTERVAL
+          && !planCheckInFlightRef.current) {
+        const planCampaignId = live.current.campaignId ?? undefined;
+        if (planCampaignId) {
+          planCheckInFlightRef.current = true;
+          invoke<string>('run_plan_check', { id: planCampaignId })
+            .then((directive) => {
+              // A campaign switch mid-flight makes this directive about the wrong
+              // story — drop it rather than brief the DM on someone else's arc,
+              // and leave the counter alone so the new campaign keeps whatever
+              // schedule its own switch handler gave it.
+              if (live.current.campaignId !== planCampaignId) return;
+              turnsSincePlanCheckRef.current = 0;
+              if (directive.trim()) pendingPlanDirectiveRef.current = directive.trim();
+            })
+            .catch((e) => console.warn('Campaign-arc plan check failed:', e))
+            .finally(() => { planCheckInFlightRef.current = false; });
+        }
+      }
       // The one-shot payloads are READ here and cleared only once the engine has
       // actually taken them, further down. They used to be cleared on the way in,
       // which meant a turn that threw consumed them anyway — and the catch below
@@ -2499,7 +2626,7 @@ export function DMConsolePage() {
         spokenText,
         battleMode: live.current.battleMode,
         speaker,
-        planCheckIn: dueForPlanCheck ? campaignPlanRef.current : undefined,
+        planCheckIn: pendingPlanDirectiveRef.current ?? undefined,
         recalledSession,
         recalledMap,
         recalledChapter,
@@ -2508,11 +2635,20 @@ export function DMConsolePage() {
         absent: live.current.absent,
         partySheets,
       });
-      // Ordinary turns stay on low effort (fast — see callDm's doc comment);
-      // only the rare plan-check-in turns, where the DM is deliberately asked
-      // to reconcile more context than usual, get bumped to medium.
-      const reply = await callDm(prompt, sessionIdRef.current, live.current.campaignId ?? undefined, dueForPlanCheck ? 'medium' : 'low');
-      if (reply.session_id) sessionIdRef.current = reply.session_id;
+      // EVERY turn stays on low effort. This used to bump to medium on plan-check
+      // turns; changing effort mid-session throws away the whole prompt cache, so
+      // the extra thinking moved to run_plan_check above instead. Do not
+      // reintroduce a per-turn effort flip here — see callDm's doc comment.
+      const reply = await callDm(prompt, sessionIdRef.current, live.current.campaignId ?? undefined, 'low');
+      // `reply.engine` is set ONLY when a different engine answered than the one
+      // asked, so its session belongs under that engine's key.
+      if (reply.session_id) {
+        sessionIdsRef.current[reply.engine ?? live.current.dmProvider] = reply.session_id;
+      }
+      // Say it out loud. Without this the only clue the DM changed hands is the
+      // prose reading differently, and the player is left wondering why it has
+      // forgotten the last ten minutes.
+      if (reply.notice) setError(reply.notice);
 
       // The engine has the prompt, so the one-shots are genuinely spent and the
       // plan check-in genuinely happened. Everything above this line is still
@@ -2526,7 +2662,8 @@ export function DMConsolePage() {
       pendingRecalledMapRef.current = null;
       pendingRecalledChapterRef.current = null;
       pendingPartySheetsRef.current = null;
-      turnsSincePlanCheckRef.current = dueForPlanCheck ? 0 : turnsSincePlanCheckRef.current + 1;
+      pendingPlanDirectiveRef.current = null;
+      turnsSincePlanCheckRef.current += 1;
 
       if (suppressNarrationRef.current) {
         // Interrupted before this turn finished — stopSpeakingAndClearQueue
@@ -3491,7 +3628,7 @@ export function DMConsolePage() {
       // and they ran AFTER setActiveCampaignId already fired the campaign-switch
       // effect's own read — which therefore saw an empty campaign and cached ''.
       // An empty ref doesn't just mean stale content, it suppresses check-ins
-      // entirely (dueForPlanCheck requires non-empty text), so without this the
+      // entirely (the check-in only fires on non-empty text), so without this the
       // brand-new campaign plays its whole first session having never once been
       // shown the lore doc and arc plan that were just generated for it.
       await refreshCampaignPlan(meta.id);

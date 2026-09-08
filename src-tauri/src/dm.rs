@@ -69,6 +69,25 @@ pub(crate) fn forget_cached_sign_in() {
 pub struct DmReply {
     pub text: String,
     pub session_id: Option<String>,
+    /// Which engine actually answered, lowercase ("claude"/"gemini"/"codex"), when
+    /// that is NOT the one the caller asked for. `None` means "the one you asked".
+    ///
+    /// The console keeps one session id per engine, and a `claude` session id means
+    /// nothing to `agy`. Without this field a failover's session id would be stored
+    /// as Claude's and `--resume`d against the wrong CLI on the next turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Plain-language reason the engine changed, for the console to show. Nobody
+    /// should have to work out from a change in prose style that the DM moved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
+impl DmReply {
+    /// A reply from the engine the caller asked for.
+    pub fn plain(text: String, session_id: Option<String>) -> Self {
+        Self { text, session_id, engine: None, notice: None }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -82,21 +101,33 @@ struct ClaudeJson {
 /// wiring can be tested directly instead of only through a live process.
 ///
 /// `effort` controls how much extended-thinking Claude does before replying
-/// (`low`/`medium`/`high`/`xhigh`/`max`, per `claude --help`). Live-measured
-/// (real turns, same campaign context): at the CLI's default effort, 9-13
+/// (`low`/`medium`/`high`/`xhigh`/`max`, per `claude --help`).
+///
+/// IT IS ALSO A PROMPT-CACHE INVALIDATOR, which the latency reasoning below
+/// missed entirely. Measured 2026-08-24 (`scripts/dm-effort-flip.py`, 6
+/// chained `--resume` turns, effort flipped on turn 4 only): the turn that
+/// switched to `medium` read **0** cached tokens and rewrote the whole ~58k
+/// prefix — $0.354 against $0.020-0.025 for its neighbours. Switching BACK is
+/// free (the low-effort cache survives untouched; the medium turn writes its
+/// own and abandons it), so it was one rewrite per check-in, not two. What
+/// invalidates is the CHANGE, not the height: any CONSTANT effort caches fine.
+/// So live turns now hold `low` unconditionally and the arc check-in moved off
+/// the hot path to `campaign::run_plan_check`, a session-less call whose effort
+/// can't touch this cache. Do not reintroduce a per-turn effort flip.
+///
+/// Live-measured (real turns, same campaign context): at the CLI's default
+/// effort — which is `high` for Sonnet on Claude Code, so this figure does NOT
+/// characterise `medium` — 9-13
 /// SECONDS of every reply's latency was spent in an internal "thinking" block
 /// before the DM's narration even started — nearly all of the perceived
 /// delay. A real side-by-side comparison (combat action, an ambiguous
 /// improvised ruling, and a chapter-conclusion judgment call) found `low`
 /// effort held up fine on all three — same correct judgment calls, equally
 /// vivid narration, no quality regression found — while cutting average
-/// reply time by roughly a quarter. `ask_dm` forces `low` for ordinary turns;
-/// DMConsolePage.tsx bumps it to `medium` specifically for the periodic
-/// "campaign-arc plan check-in" turns (see dmPrompt.ts's planCheckIn) — the
-/// one point where the DM is deliberately asked to reconcile more context
-/// than usual, and those turns are rare enough (session start, chapter
-/// changes, every 8 turns otherwise) that the extra latency there barely
-/// affects the average.
+/// reply time by roughly a quarter. `ask_dm` forces `low`, and DMConsolePage.tsx
+/// now passes `low` for EVERY turn including the plan-check one — see the cache
+/// note above for why the old `medium` bump had to go, and `run_plan_check` for
+/// where the extra thinking went instead.
 ///
 /// Every call also unconditionally passes `--tools ""`, disabling Claude
 /// Code's built-in tool set (Bash, Edit, Read, Write, Grep, ...). None of
@@ -198,6 +229,67 @@ fn extract_text_delta(line: &serde_json::Value) -> Option<String> {
         return None;
     }
     delta.get("text")?.as_str().map(|s| s.to_string())
+}
+
+/// Appends one line per `claude` call to `%TEMP%/tavern_sheet_dm_usage.log`:
+/// which call it was, and the four numbers off the terminal result line.
+///
+/// Exists as the regression check for the effort-flip fix (see
+/// build_claude_args). `cache_creation_input_tokens` is the tell — a live turn
+/// re-using its prefix writes a few hundred tokens and reads the rest, so ANY
+/// live turn logging `read: 0` against a large `write` means something started
+/// invalidating the prompt cache again. That is invisible from the UI and shows
+/// up only as a slow, expensive session, which is exactly how the effort flip
+/// went unnoticed for months.
+///
+/// Appends rather than truncating (unlike write_claude_debug_log, which is a
+/// one-shot failure dump), and stays silent on any IO error — a telemetry line
+/// must never be able to break a turn at the table.
+fn log_turn_usage(label: &str, line: &serde_json::Value) {
+    use std::io::Write as _;
+    let Some(u) = line.get("usage") else { return };
+    let n = |k: &str| u.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+    let read = n("cache_read_input_tokens");
+    let write = n("cache_creation_input_tokens");
+    let input = n("input_tokens");
+    let cost = line.get("total_cost_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let entry = format!(
+        "{}\t{label}\tprompt {}\tread {read}\twrite {write}\tin {input}\tout {}\t${cost:.4}\n",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        read + write + input,
+        n("output_tokens"),
+    );
+    let path = std::env::temp_dir().join("tavern_sheet_dm_usage.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(entry.as_bytes());
+    }
+}
+
+/// Records a `claude` call that never produced usage numbers, in the same log
+/// and the same shape as `log_turn_usage` — so a run of the log reads as the
+/// full history of calls, not just the ones that worked.
+///
+/// Exists for the arc check-in specifically: it fires into the background and
+/// nothing at the table is waiting on it, so a CLI error, an expired auth, or a
+/// timeout would otherwise vanish without a trace. Arc guidance quietly ceasing
+/// is not visible until the story has already drifted.
+pub(crate) fn log_call_failure(label: &str, err: &str) {
+    use std::io::Write as _;
+    let entry = format!(
+        "{}\t{label}\tFAILED\t{}\n",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        err.replace('\n', " ").chars().take(300).collect::<String>(),
+    );
+    let path = std::env::temp_dir().join("tavern_sheet_dm_usage.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(entry.as_bytes());
+    }
 }
 
 /// Extracts `(result, session_id)` from a stream-json line, if it's the
@@ -873,6 +965,10 @@ fn run_claude(prompt: String, session_id: Option<String>, cwd: Option<PathBuf>, 
         return Err(format!("Claude returned an error: {}", err.trim()));
     }
 
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+        log_turn_usage("one-shot", &v);
+    }
+
     let parsed: ClaudeJson = serde_json::from_slice(&out.stdout).map_err(|e| {
         format!(
             "Couldn't parse Claude's reply: {e}. Raw: {}",
@@ -880,10 +976,7 @@ fn run_claude(prompt: String, session_id: Option<String>, cwd: Option<PathBuf>, 
         )
     })?;
 
-    Ok(DmReply {
-        text: parsed.result.unwrap_or_default(),
-        session_id: parsed.session_id,
-    })
+    Ok(DmReply::plain(parsed.result.unwrap_or_default(), parsed.session_id))
 }
 
 /// Streaming counterpart to `run_claude`, used only by `ask_dm` (the DM's own
@@ -906,6 +999,12 @@ fn run_claude_streaming(
     let stdout = child.stdout.take().ok_or("no stdout handle")?;
     let stderr = child.stderr.take().ok_or("no stderr handle")?;
 
+    // Only the STREAMING path registers a pid, and that is deliberate: the
+    // one-shot path (run_claude — chapterization, the arc check-in, every
+    // background pass) must stay un-killable by a barge-in, since nothing at the
+    // table is waiting on it and cancelling it would silently drop work the DM
+    // asked for. Do not "fix" this by registering one-shots here.
+    //
     // Register this turn's pid so a real barge-in (cancel_dm_turn) can
     // actually kill it — see DmTurnControl's doc comment.
     let turn_control = app.state::<DmTurnControl>();
@@ -938,6 +1037,7 @@ fn run_claude_streaming(
         };
 
         if let Some(result) = extract_final_result(&value) {
+            log_turn_usage("live-turn", &value);
             final_result = Some(result);
             break;
         }
@@ -982,7 +1082,7 @@ fn run_claude_streaming(
             // void, so this just needs to resolve cleanly instead of
             // rejecting with a scary "Claude returned an error" message for
             // something the player intentionally caused.
-            return Ok(DmReply { text: String::new(), session_id: None });
+            return Ok(DmReply::plain(String::new(), None));
         }
         #[cfg(windows)]
         write_claude_debug_log(
@@ -995,7 +1095,7 @@ fn run_claude_streaming(
     }
 
     let (text, returned_session_id) = final_result.ok_or("Claude's stream ended without a final result line")?;
-    Ok(DmReply { text, session_id: returned_session_id })
+    Ok(DmReply::plain(text, returned_session_id))
 }
 
 /// Real barge-in cancellation — kills whichever `claude` turn is currently in
@@ -1064,10 +1164,75 @@ pub async fn ask_dm(
     };
     let app_for_emit = app.clone();
     tokio::task::spawn_blocking(move || {
-        run_claude_streaming(&app_for_emit, prompt, session_id, cwd, Some("sonnet"), effort.as_deref())
+        match run_claude_streaming(
+            &app_for_emit, prompt.clone(), session_id, cwd.clone(), Some("sonnet"), effort.as_deref(),
+        ) {
+            Ok(reply) => Ok(reply),
+            // Running out of Claude quota is not a broken app, and it always
+            // happens mid-session — the DM console had NO failover at all, so a
+            // limit reached on turn 40 ended the night with an error where the
+            // narration should have been. Ingestion has done this since it was
+            // written (local_llm.rs's ask_ingest_once); the live turn, the one
+            // place people are actually waiting, was the path without it.
+            Err(e) if crate::local_llm::looks_rate_limited(&e) => {
+                crate::maplog::log("DM TURN FAILING OVER", &format!("Claude: {e}"));
+                let Some(other) = dm_failover_engine(&prompt) else { return Err(e) };
+                // NO session id. It belongs to `claude` and means nothing to
+                // another CLI; passing it would make the fallback resume a
+                // conversation that does not exist there. The campaign folder
+                // still reaches the new engine through run_engine_turn's
+                // cli_project_context, so it keeps the persona and the house
+                // rules even though it loses tonight's back-and-forth.
+                match run_engine_turn(&app_for_emit, other, &prompt, None, cwd, effort.as_deref()) {
+                    Ok(mut reply) => {
+                        reply.engine = Some(other.setting_value().to_string());
+                        reply.notice = Some(format!(
+                            "Claude hit its usage limit, so {} answered this turn. It does not have \
+tonight's conversation — it is working from the campaign notes — so remind it of anything that \
+happened in the last few turns. Turns go back to Claude by themselves once the limit resets.",
+                            other.label()
+                        ));
+                        Ok(reply)
+                    }
+                    Err(second) => Err(format!("{e}\n\nAlso tried {}: {second}", other.label())),
+                }
+            }
+            Err(e) => Err(e),
+        }
     })
     .await
     .map_err(|e| format!("DM task failed: {e}"))?
+}
+
+/// Who takes the turn when Claude is out of quota: the configured cross-check
+/// reviewer first (it is the engine the user already chose as their second
+/// opinion), then any other installed subscription CLI.
+///
+/// Deliberately does NOT probe for a sign-in first. Gemini's only honest auth
+/// check is a real model call, and on a signed-out machine that spawn opens a
+/// browser and blocks for up to a minute (see engine_auth_state) — during a live
+/// turn that is worse than simply trying and reporting both failures.
+fn dm_failover_engine(prompt: &str) -> Option<crate::cli_provider::CliEngine> {
+    use crate::cli_provider::CliEngine;
+    // Gemini before Codex, by request. Codex is argv-only, so `engine_can_carry`
+    // also rules it out for a long turn where Gemini would still work.
+    [CliEngine::Gemini, CliEngine::Codex]
+        .into_iter()
+        .find(|e| resolve_engine_exe(*e).is_some() && engine_can_carry(*e, prompt.chars().count()))
+}
+
+/// Which subscription CLI would take a turn of `prompt_chars` if Claude were
+/// unavailable — `"gemini"`, `"codex"`, or `None` when neither is installed.
+///
+/// The console asks BEFORE a turn, so that when Claude is near its limit the
+/// turn is routed away pre-emptively rather than after a failure. `None` is the
+/// console's cue to try a configured local model, which lives on its own command
+/// (`ask_dm_local`) with its own session history and server settings, and so is
+/// chosen there rather than here.
+#[tauri::command]
+pub async fn dm_fallback_engine(prompt_chars: Option<usize>) -> Result<Option<String>, String> {
+    let probe = "x".repeat(prompt_chars.unwrap_or(0));
+    Ok(dm_failover_engine(&probe).map(|e| e.setting_value().to_string()))
 }
 
 /// One-shot, session-less, cwd-less call to `claude` — for utility tasks like
@@ -1093,17 +1258,26 @@ pub fn ask_claude_once(prompt: String, model: Option<&str>, effort: Option<&str>
 /// a real DM turn gets. Session-less, so it doesn't disturb any live `--resume`
 /// chain.
 ///
-/// Exists for the retrieval end-to-end test, which can only answer its question
-/// — does the DM actually reach for a `recallSession` action on its own? — from
-/// a turn that genuinely has session_index.md loaded. A cwd-less
-/// `ask_claude_once` would have no idea the index exists.
+/// Two callers, and the session-lessness is the point for both.
 ///
-/// `#[cfg(test)]` because that's the honest scope today: nothing in production
-/// needs a cwd-aware one-shot (the real turn loop goes through `ask_dm`, which
-/// has its own session/effort handling). Drop the attribute if that changes.
-#[cfg(test)]
-pub fn ask_claude_once_in(prompt: String, cwd: PathBuf, model: Option<&str>) -> Result<String, String> {
-    run_claude(prompt, None, Some(cwd), model, None).map(|r| r.text)
+/// The retrieval end-to-end test can only answer its question — does the DM
+/// actually reach for a `recallSession` action on its own? — from a turn that
+/// genuinely has session_index.md loaded. A cwd-less `ask_claude_once` would
+/// have no idea the index exists.
+///
+/// `campaign::run_plan_check` is the production caller (this used to be
+/// `#[cfg(test)]`). The periodic campaign-arc check-in used to run INSIDE the
+/// live turn at `medium` effort, and measurement showed that flip cost the
+/// entire prompt cache: the turn that switched to medium read 0 tokens and
+/// rewrote all ~58k of the prefix at ~14x a neighbouring turn (see
+/// build_claude_args's doc comment). Moving the arc pass here fixes it
+/// structurally rather than by lowering the effort — because this call has no
+/// `--resume` session, its `effort` is chosen INDEPENDENTLY of the live turn
+/// loop's and cannot invalidate the live session's cached prefix no matter
+/// what it is set to. That independence is the entire reason this function is
+/// public. Callers on the hot path must not await it.
+pub fn ask_claude_once_in(prompt: String, cwd: PathBuf, model: Option<&str>, effort: Option<&str>) -> Result<String, String> {
+    run_claude(prompt, None, Some(cwd), model, effort).map(|r| r.text)
 }
 
 /// Runs `claude auth status` — fast, no model call, no cwd/session needed —
@@ -1157,7 +1331,46 @@ fn claude_logged_in() -> Result<bool, String> {
             ));
         }
     };
-    Ok(parsed.get("loggedIn").and_then(|v| v.as_bool()).unwrap_or(false))
+    if !parsed.get("loggedIn").and_then(|v| v.as_bool()).unwrap_or(false) {
+        return Ok(false);
+    }
+    // `claude auth status` answers "do credentials exist?", NOT "do they work?".
+    // Measured 2026-09-06: with an access token 13 days expired it still printed
+    // loggedIn:true, authMethod claude.ai, subscriptionType max — while every
+    // real call returned `401 OAuth access token has expired`. That false
+    // positive is worse than a false negative, because EngineAccounts renders a
+    // signed-in tick and HIDES the Sign in button, so the app reports itself
+    // healthy and offers no route to the fix.
+    //
+    // The CLI exposes no expiry and has no refresh subcommand, so the only
+    // cheap honest signal is the credential file's own expiresAt. Treated as
+    // advisory: unreadable file, missing field or unparseable value all fall
+    // through to the status answer above, so this can only ever downgrade a
+    // token we can PROVE is stale — never invent a logout.
+    Ok(!claude_token_expired())
+}
+
+/// True only when the stored OAuth token's `expiresAt` is readable AND in the
+/// past. Any doubt returns false, leaving `claude auth status` the decider.
+fn claude_token_expired() -> bool {
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return false;
+    };
+    let path = std::path::Path::new(&home).join(".claude").join(".credentials.json");
+    let Ok(raw) = std::fs::read_to_string(path) else { return false };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else { return false };
+    let Some(exp_ms) = v
+        .get("claudeAiOauth")
+        .and_then(|o| o.get("expiresAt"))
+        .and_then(|e| e.as_i64())
+    else {
+        return false;
+    };
+    let now_ms = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i64,
+        Err(_) => return false,
+    };
+    exp_ms <= now_ms
 }
 
 /// Writes exactly what happened on the most recent `claude` auth probe/login
@@ -2146,7 +2359,7 @@ fn run_engine_turn(
     };
 
     let mut session = session_id.map(str::to_string);
-    let mut reply = DmReply { text: String::new(), session_id: None };
+    let mut reply = DmReply::plain(String::new(), None);
     for (i, piece) in pieces.iter().enumerate() {
         reply = run_engine_turn_once(app, engine, piece, session.as_deref(), cwd.clone(), effort)?;
         // The barge-in contract: empty text AND no session id. Stop priming
@@ -2176,7 +2389,7 @@ fn run_engine_turn(
     }
     // `session` holds the live conversation even when the final piece's envelope
     // omitted the id; the frontend needs it to resume next turn.
-    Ok(DmReply { text: reply.text, session_id: session.or(reply.session_id) })
+    Ok(DmReply::plain(reply.text, session.or(reply.session_id)))
 }
 
 /// One spawn: feed the prompt, collect the reply and whatever session id the
@@ -2273,7 +2486,7 @@ fn run_engine_turn_once(
         // is deliberate — the frontend only overwrites its stored id when one
         // comes back, so the thread survives the interruption.
         let _ = std::fs::remove_file(&out_path);
-        return Ok(DmReply { text: String::new(), session_id: None });
+        return Ok(DmReply::plain(String::new(), None));
     }
 
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -2285,7 +2498,7 @@ fn run_engine_turn_once(
     let session_id = crate::cli_provider::extract_session_id(engine, &stdout);
 
     match text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
-        Some(text) => Ok(DmReply { text, session_id }),
+        Some(text) => Ok(DmReply::plain(text, session_id)),
         None => {
             let raw = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
             // A token that lapses mid-session comes back here as a wall of CLI
@@ -3250,6 +3463,37 @@ mod tests {
     fn extract_final_result_ignores_non_result_lines() {
         let value: serde_json::Value = serde_json::from_str(r#"{"type":"stream_event"}"#).unwrap();
         assert_eq!(extract_final_result(&value), None);
+    }
+
+    /// The whole point of the failover: the engine that answered has to be
+    /// NAMEABLE by the console, or its session id gets filed under Claude and
+    /// `--resume`d against a CLI that never saw it.
+    #[test]
+    fn setting_value_round_trips_through_from_setting() {
+        use crate::cli_provider::CliEngine;
+        for e in [CliEngine::Claude, CliEngine::Codex, CliEngine::Gemini] {
+            assert_eq!(CliEngine::from_setting(e.setting_value()), e, "{} did not round-trip", e.label());
+        }
+    }
+
+    /// A usage limit must be recognised as "try someone else", not as a broken
+    /// app. These are the wordings the CLIs actually use.
+    #[test]
+    fn a_usage_limit_is_a_failover_trigger_and_a_real_fault_is_not() {
+        for hit in [
+            "Claude AI usage limit reached|1788820000",
+            "API Error: 429 rate limit exceeded",
+            "resource_exhausted: quota",
+        ] {
+            assert!(crate::local_llm::looks_rate_limited(hit), "missed a limit: {hit}");
+        }
+        for miss in [
+            "Failed to authenticate. API Error: 401 OAuth access token has expired.",
+            "CLAUDE_NOT_INSTALLED",
+            "failed writing prompt: The pipe has been ended",
+        ] {
+            assert!(!crate::local_llm::looks_rate_limited(miss), "wrongly treated as a limit: {miss}");
+        }
     }
 
     #[test]

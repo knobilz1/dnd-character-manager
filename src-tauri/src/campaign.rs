@@ -368,6 +368,38 @@ Players tell speakers apart by ear, so NPCs get distinct synthesized voices.
 
 **5. Unnamed one-off speakers** carry gender in the tag itself — `[Old Man]:`, `[Young Woman]:`, `[Female Guard]:`, or `[Innkeeper|male]:`. Never a bare genderless role like `[Guard]:`. Someone with a single throwaway line needs no permanent voice, but still tag them with gender.
 
+## Where a comparison is allowed to reach
+
+Your specific, physical detail is the best thing you do — keep it. This is about the
+figurative layer on top of it, which is where narration goes wrong.
+
+Describe first. Reach for a comparison only when plain description genuinely won't land
+the thing, and at most once in a reply. A comparison is not a vividness tax you owe
+every paragraph; used sparingly it lands, used constantly it turns into noise the table
+stops hearing.
+
+When you do reach for one, it must reach for something IN THIS WORLD — ideally something
+physically present in the scene, otherwise something these characters could plausibly
+have seen. The test: could the person standing in this scene have thought of it? If the
+comparison imports an object, a technology, or an idea from outside the fiction, the
+listener has to leave the scene to decode it, and the image dies on the way back.
+
+It also has to make the thing CLEARER than the literal description would. If it only
+makes the sentence fancier, cut it and say the plain thing.
+
+Never use second-person hypotheticals — "the way you'd look at...", "like you would if..."
+They ask a player to imagine a different scene in order to picture this one.
+
+Two real examples from this table, same night:
+
+Good — "the face is softer than you remember, like the wood is slowly forgetting what it
+was copying." The wood is right there in her hands, and the comparison carries the actual
+plot point: the doll is losing the boy.
+
+Bad — "he looks at it the way you'd look at a clock running down." A wound clock is not
+in this world, the phrasing is a second-person hypothetical, and it clarifies nothing
+about his face. The literal beat was stronger and was already there: "Not surprised. Not
+grieving. Just noting it."
 ## Out-of-character requests
 Sometimes the table steps outside the fiction entirely — testing the microphone, asking you to demo what a voice sounds like, asking how the app works, or otherwise clearly addressing you (the DM/app) rather than acting through their characters. Answer those naturally, but nothing said or invented to satisfy one is part of the campaign: never emit a dm-actions block for it, and never let a name, place, or event you made up purely to fulfill a demo/test bleed into entities.md/locations.md/flagged_facts.md/MEMORY.md — those files are the permanent record of the actual story, and an invented sound-check character or made-up test location has no business surviving in there forever.
 
@@ -10666,7 +10698,13 @@ pub fn set_active_module(app: AppHandle, id: String, module_id: String) -> Resul
 /// string). Empty string if neither exists yet.
 #[tauri::command]
 pub fn read_campaign_plan(app: AppHandle, id: String) -> Result<String, String> {
-    let dir = campaign_dir(&app, &id)?;
+    read_campaign_plan_at(&campaigns_root(&app)?, &id)
+}
+
+/// The AppHandle-free half, so `run_plan_check` can reach the same text without
+/// going back out through the command layer.
+pub(crate) fn read_campaign_plan_at(root: &Path, id: &str) -> Result<String, String> {
+    let dir = campaign_dir_at(root, id)?;
     let lore = read_optional(&dir.join("memory").join("campaign_lore.md"));
     let module_plan = read_optional(&dir.join("active_module").join("plan.md"));
     let mut parts = vec![];
@@ -10677,6 +10715,82 @@ pub fn read_campaign_plan(app: AppHandle, id: String) -> Result<String, String> 
         parts.push(format!("## Active module's arc plan\n{}", module_plan.trim()));
     }
     Ok(parts.join("\n\n"))
+}
+
+/// The prompt the arc pass runs. Split out from `run_plan_check` so the shape of
+/// the ask is testable without a live `claude` process.
+///
+/// Every token this returns is injected into the NEXT live turn and then paid
+/// for again on every turn after it (it lands in the resumed transcript), so the
+/// length cap is not politeness — it is the whole reason this is affordable. And
+/// it must come back as a directive TO the DM, never as prose for the table:
+/// this text is read mid-turn, and narration arriving here would be spoken aloud
+/// out of nowhere.
+pub(crate) fn plan_check_prompt(plan: &str) -> String {
+    format!(
+        "You are reviewing your own campaign against its arc plan. Your CLAUDE.md, memory, \
+and the active chapter are already loaded — read them as the state of play.\n\n\
+{plan}\n\n\
+Against that plan and where the story has actually got to, write the DM a short private \
+note: what needs attention NOW in pacing, which NPCs or threads have gone quiet, and what \
+to foreshadow next.\n\n\
+Rules for your reply:\n\
+- At most 6 short bullets, under 150 words total. Nothing else — no preamble, no sign-off, \
+no dm-actions block.\n\
+- It is a note TO the DM, not narration FOR the players. Never write dialogue or prose to \
+be read aloud.\n\
+- Only what is actionable in the next few scenes. Skip anything already on track.\n\
+- Open with one line saying this note REPLACES any earlier arc note from this session. \
+Several of these accumulate in your history over a night and the old ones do not expire \
+on their own; if you are reversing earlier guidance, say so outright."
+    )
+}
+
+/// The periodic campaign-arc check-in, run OFF the live turn loop.
+///
+/// It used to happen inside a real turn, bumped to `medium` effort — which
+/// measurement showed rewrote the entire ~58k prompt cache every time it fired
+/// (see dm.rs's build_claude_args doc comment). This runs `claude` session-lessly
+/// in the campaign's own directory instead, so it gets the same CLAUDE.md and
+/// `@import`ed memory a real turn gets while touching no `--resume` chain, and
+/// its effort is free to be whatever the arc pass actually deserves.
+///
+/// Measured 2026-08-24 (`scripts/dm-plan-check-cost.py`), against the in-turn
+/// flip's $0.354: **$0.171 at `low`, $0.203 at `medium`** — and, unlike the old
+/// one, FLAT, because it prices the ~33k standing block instead of a live prefix
+/// that grows ~462 tokens every turn. `medium` is the default because the extra
+/// $0.03 is the entire point of moving the pass here. The same run confirmed the
+/// live chain is untouched: the turn after two session-less calls still read
+/// 58,702 and wrote 274. It also killed a plausible hypothesis — a session-less
+/// call does NOT hit the live session's cached block even at identical effort;
+/// it reuses only ~6k of Claude Code's own base prompt and writes its own
+/// campaign prefix.
+///
+/// It cannot be killed by a barge-in either, and that is by construction rather
+/// than by care: `cancel_dm_turn` kills the pid registered by
+/// `run_claude_streaming`, and this goes through `run_claude`, which never
+/// registers one.
+///
+/// Returns the directive itself, for the frontend to ride into the NEXT turn as
+/// `planCheckIn`. Empty string when the campaign has no plan yet — there is
+/// nothing to check against, and the caller should skip the injection entirely.
+/// Runs a real LLM call, so the frontend must NOT await this inside a turn.
+#[tauri::command]
+pub async fn run_plan_check(app: AppHandle, id: String, effort: Option<String>) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let root = campaigns_root(&app)?;
+        let plan = read_campaign_plan_at(&root, &id)?;
+        if plan.trim().is_empty() {
+            return Ok(String::new());
+        }
+        let dir = campaign_dir_at(&root, &id)?;
+        let effort = effort.as_deref().unwrap_or("medium");
+        crate::dm::ask_claude_once_in(plan_check_prompt(&plan), dir, Some("sonnet"), Some(effort))
+            .map(|s| s.trim().to_string())
+            .inspect_err(|e| crate::dm::log_call_failure("plan-check", e))
+    })
+    .await
+    .map_err(|e| format!("Plan check task failed: {e}"))?
 }
 
 /// Sets the current chapter within the active module — called automatically
@@ -10707,6 +10821,53 @@ pub async fn resolve_chapter_section(app: AppHandle, id: String, module_id: Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The style rules in BASE_CLAUDE_MD push hard for vividness ("flat, neutral
+    /// recitation is the failure mode to avoid") and say nothing about figurative
+    /// language, so the model reached for simile as the cheapest vividness signal
+    /// and imported vehicles from outside the fiction ("the way you'd look at a
+    /// clock running down" — in Barovia). This rule has to live in DM_RULES, NOT
+    /// BASE_CLAUDE_MD: the latter is written once at campaign creation and never
+    /// rewritten, so an existing campaign would never see it.
+    #[test]
+    fn the_comparison_rule_ships_in_the_rewritten_rules_not_the_write_once_prompt() {
+        let rules = dm_rules_for_mode("theater");
+        assert!(rules.contains("Where a comparison is allowed to reach"));
+        assert!(rules.contains("second-person hypotheticals"), "the 'the way you'd...' ban must survive edits");
+        assert!(rules.contains("IN THIS WORLD"), "the in-world constraint is the whole rule");
+        assert!(!BASE_CLAUDE_MD.contains("Where a comparison is allowed to reach"),
+            "putting it in BASE_CLAUDE_MD would reach new campaigns only");
+    }
+
+    /// The arc directive is injected into a live turn and then rides in the
+    /// resumed transcript for the rest of the sitting, so its length is a
+    /// recurring cost — and it is read mid-turn, so prose that looks like
+    /// narration gets spoken aloud out of nowhere. Both constraints live only in
+    /// this prompt's wording; nothing downstream enforces them.
+    #[test]
+    fn the_plan_check_prompt_asks_for_a_short_dm_facing_note() {
+        let p = plan_check_prompt("## Active module's arc plan\nStrahd should appear by chapter 3.");
+        assert!(p.contains("Strahd should appear by chapter 3."), "the plan itself must be in the prompt");
+        assert!(p.contains("150 words"), "the length cap is the reason this is affordable");
+        assert!(p.contains("not narration"), "must forbid prose the DM would read aloud");
+        assert!(p.contains("no dm-actions block"), "a directive must not carry side effects");
+        // These accumulate in the resumed transcript — the one-shot ref drops each
+        // one from the PROMPT, but nothing drops it from Claude's history, so turn
+        // 8's guidance is still sitting there when turn 40's lands.
+        assert!(p.contains("REPLACES any earlier arc note"), "a new directive must supersede the old ones");
+    }
+
+    /// run_plan_check skips the LLM call entirely when this comes back empty, so
+    /// a campaign with no lore and no module plan costs nothing.
+    #[test]
+    fn a_campaign_with_no_lore_and_no_module_plan_has_an_empty_plan() {
+        let s = Scratch::new("plan-check-empty");
+        fs::create_dir_all(s.0.join("c1").join("memory")).unwrap();
+        assert_eq!(read_campaign_plan_at(&s.0, "c1").unwrap(), "");
+
+        fs::write(s.0.join("c1").join("memory").join("campaign_lore.md"), "The valley is cursed.").unwrap();
+        assert!(read_campaign_plan_at(&s.0, "c1").unwrap().contains("The valley is cursed."));
+    }
 
     /// A fresh, self-cleaning scratch directory per test (avoids adding a
     /// tempfile dependency just for this).
@@ -15741,7 +15902,7 @@ DM: \"A hedge-witch out in the fen. Calder paid her forty gold. She kept the rec
         let prompt = "Current party status:\nThorin (Alex) — L3 fighter/3 | HP 20/20 | —\n\n\
 The player playing Thorin says: Hang on — remind me exactly who poisoned the well, and who did they pay to actually brew it? I want the specific names, not a vague recollection.";
 
-        let reply = crate::dm::ask_claude_once_in(prompt.to_string(), dir.clone(), Some("sonnet")).unwrap();
+        let reply = crate::dm::ask_claude_once_in(prompt.to_string(), dir.clone(), Some("sonnet"), None).unwrap();
         println!("=== DM REPLY ===\n{reply}\n");
 
         assert!(
