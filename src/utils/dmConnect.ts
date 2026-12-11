@@ -29,12 +29,37 @@ function dmHeaders(extra?: Record<string, string>): Record<string, string> {
   return { ...extra, ...(pin ? { 'X-Tavern-Pin': pin } : {}) };
 }
 
+/** The listener's 401, as its own type so a caller can tell it apart.
+ *
+ *  party_listener.rs answers 401 for exactly one reason, a wrong or missing
+ *  table PIN, and that PIN rotates every time the DM restarts their app. So it's
+ *  the failure a returning player hits first. As a plain Error it read the same
+ *  as "DM unreachable": the sheet's Send to DM button said "Couldn't reach the
+ *  DM", and the only fix was Home → Settings → back to the sheet → send again.
+ *  Typed, the button can put the PIN field in front of the player right where
+ *  the send failed (see DmConnectionDialog). */
+export class DmPinError extends Error {
+  constructor(message = "Wrong or missing table PIN — ask the DM for tonight's PIN.") {
+    super(message);
+    this.name = 'DmPinError';
+  }
+}
+
+/** What to tell a player whose request came back as a DmPinError. "Never entered
+ *  one" and "the saved one is stale" are different fixes (go find it, versus ask
+ *  for tonight's), so name the PIN that was sent when there is one. Reads the
+ *  store the same way dmHeaders does, so it describes the PIN actually sent. */
+export function pinRejectionMessage(): string {
+  const pin = useSettingsStore.getState().dmPin.trim();
+  return pin
+    ? `The DM didn't accept the PIN ${pin}. It changes every time the DM restarts their app, so ask them for tonight's.`
+    : "The DM's table needs a PIN. Ask the DM for tonight's; it's shown on their DM Console.";
+}
+
 /** A failed response as an error the player can act on. Every 401 from the DM
  *  listener means the PIN, and "DM responded 401" tells them nothing useful. */
 function dmError(status: number): Error {
-  return status === 401
-    ? new Error("Wrong or missing table PIN — ask the DM for tonight's PIN.")
-    : new Error(`DM responded ${status}`);
+  return status === 401 ? new DmPinError() : new Error(`DM responded ${status}`);
 }
 
 /** Prefer the DM's own words to a bare status code.
@@ -46,6 +71,9 @@ function dmError(status: number): Error {
  *  sendTablePhoto was the one path that did this correctly). */
 async function dmFailure(res: { status: number; json: () => Promise<unknown> }): Promise<Error> {
   const body = (await res.json().catch(() => null)) as { error?: string } | null;
+  // A 401 keeps its type even when it carries words, or the routes that read the
+  // body would lose the "this is the PIN" signal the others keep.
+  if (res.status === 401) return new DmPinError(body?.error || undefined);
   return body?.error ? new Error(body.error) : dmError(res.status);
 }
 
@@ -130,7 +158,10 @@ export async function sendCharacterToDM(character: Character, ip: string): Promi
     body: JSON.stringify(payload),
     connectTimeout: 5000,
   });
-  if (!res.ok) throw dmError(res.status);
+  // dmFailure, not dmError: this route answers 409 with "The DM has the console
+  // closed right now…" when the DM is off the console page, which the bare status
+  // turned into "DM responded 409" on the very button players press most.
+  if (!res.ok) throw await dmFailure(res);
 }
 
 /** One line of narration the DM has spoken, as broadcast to every connected
