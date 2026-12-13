@@ -29,7 +29,8 @@ import { ModelConnectionSettings } from '../../components/ModelConnection';
 import { requireAi, useModelGate } from '../../components/ModelGate';
 import type { TileStyleId } from '../../utils/battleMapRender';
 import { TILE_STYLES } from '../../data/tileStyles';
-import { startRecording, stopAndTranscribe, warmupSTT, previewVoice, stopSpeaking, prepareSpeech, playPrepared, discardPrepared, listAudioOutputDevices, testAudioOutputDevice, audioOutputSelectionSupported } from '../../utils/dmSpeech';
+import { startRecording, stopAndTranscribe, warmupSTT, previewVoice, stopSpeaking, prepareSpeech, playPrepared, discardPrepared, currentPlaybackFraction, listAudioOutputDevices, testAudioOutputDevice, audioOutputSelectionSupported } from '../../utils/dmSpeech';
+import { chunkLength, chunkText, lookaheadBudget, queueStartsWith, linesHeardSoFar, FIRST_CHUNK_CHARS, type QueuedLine } from '../../utils/speechChunks';
 import type { PreparedSpeech } from '../../utils/dmSpeech';
 import { pickEphemeralVoice, pickVoiceForGender, inferGender, inferGenderStrict } from '../../utils/dmVoices';
 import { getRace } from '../../data/races';
@@ -740,7 +741,7 @@ export function DMConsolePage() {
   const navigate = useNavigate();
   const { party, upsert, remove, clear } = usePartyStore();
   const { activeCampaignId, setActiveCampaignId } = useCampaignStore();
-  const { dmProvider, localLlmBaseUrl, localLlmModel, ingestionProvider, crossCheckEnabled, crossCheckEngines, ttsEngine, setTtsEngine, battleTileStyle, setBattleTileStyle, setTileLibraryPath, dmAudioOutputDeviceId, setDmAudioOutputDeviceId } = useSettingsStore();
+  const { dmProvider, dmClaudeModel, localLlmBaseUrl, localLlmModel, ingestionProvider, crossCheckEnabled, crossCheckEngines, ttsEngine, setTtsEngine, battleTileStyle, setBattleTileStyle, setTileLibraryPath, dmAudioOutputDeviceId, setDmAudioOutputDeviceId } = useSettingsStore();
 
   const [listening, setListening] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
@@ -1502,7 +1503,13 @@ export function DMConsolePage() {
   // before this pipeline existed.
   const narrationBufferRef = React.useRef('');
   const streamedAnyChunkRef = React.useRef(false);
-  const sentenceQueueRef = React.useRef<{ text: string; voiceId?: string; pitch?: string; speed?: number }[]>([]);
+  const sentenceQueueRef = React.useRef<QueuedLine[]>([]);
+  /** The sentences in the clip playing right now. The drain loop voices a
+   *  speaker's consecutive sentences in one clip (see speechChunks.ts), so a
+   *  barge-in needs these plus currentPlaybackFraction() to know which of them
+   *  were actually heard — spokenThisTurnRef only learns about a clip once it
+   *  has finished. */
+  const playingLinesRef = React.useRef<string[]>([]);
   const drainingPromiseRef = React.useRef<Promise<void> | null>(null);
   /** Bumped by every stop (End Session, barge-in, campaign switch, Stop DM).
    *
@@ -1783,24 +1790,43 @@ export function DMConsolePage() {
         // and the item after that starts preparing in parallel with this
         // item's playback — so by the time playback ends, the next line is
         // usually already sitting ready.
-        let prepared: PreparedSpeech | null = null;
+        //
+        // Each clip covers a CHUNK — one speaker's consecutive sentences,
+        // grouped by speechChunks.ts — rather than a single sentence, so the
+        // engine phrases a speech as one passage. A chunk prepared while
+        // nothing is playing stays small (FIRST_CHUNK_CHARS: it is waited for
+        // in silence); the lookahead may take on more, since it has the whole
+        // current clip's playback to finish in.
+        const prepareChunk = (lines: QueuedLine[]) =>
+          prepareSpeech(chunkText(lines), lines[0].voiceId, lines[0].pitch, lines[0].speed);
+        let prepared: { lines: QueuedLine[]; speech: PreparedSpeech } | null = null;
         try {
         while (sentenceQueueRef.current.length > 0) {
-          const next = sentenceQueueRef.current.shift()!;
-          // Which playback era this line belongs to, captured BEFORE the
+          // Which playback era this chunk belongs to, captured BEFORE the
           // synthesis await that a stop can land inside.
           const epoch = playbackEpochRef.current;
+          let lines: QueuedLine[];
           let current: PreparedSpeech;
-          try {
-            current = prepared ?? (await prepareSpeech(next.text, next.voiceId, next.pitch, next.speed));
-          } catch (e) {
-            // One line that won't synthesize must not take the rest of the
-            // session's narration with it — drop it and keep draining.
-            console.error('[tts] synthesis failed, skipping line', e);
+          if (prepared && queueStartsWith(sentenceQueueRef.current, prepared.lines)) {
+            lines = sentenceQueueRef.current.splice(0, prepared.lines.length);
+            current = prepared.speech;
             prepared = null;
-            continue;
+          } else {
+            // Either nothing was prepared, or the queue was replaced since
+            // (a replay can swap it during the beat below without bumping the
+            // epoch) — that audio is for lines no longer next, so drop it.
+            if (prepared) discardPrepared(prepared.speech);
+            prepared = null;
+            lines = sentenceQueueRef.current.splice(0, chunkLength(sentenceQueueRef.current, FIRST_CHUNK_CHARS));
+            try {
+              current = await prepareChunk(lines);
+            } catch (e) {
+              // One chunk that won't synthesize must not take the rest of the
+              // session's narration with it — drop it and keep draining.
+              console.error('[tts] synthesis failed, skipping line', e);
+              continue;
+            }
           }
-          prepared = null;
           // A stop landed while this line was being synthesized, so its audio
           // belongs to a turn nobody is listening to any more. `continue`
           // rather than `return`: the loop re-reads the queue, so it exits on
@@ -1813,15 +1839,18 @@ export function DMConsolePage() {
             continue;
           }
 
-          const upcoming = sentenceQueueRef.current[0];
-          const lookahead = upcoming ? prepareSpeech(upcoming.text, upcoming.voiceId, upcoming.pitch, upcoming.speed).catch(() => null) : null;
+          const upcoming = sentenceQueueRef.current.slice(0, chunkLength(sentenceQueueRef.current, lookaheadBudget(lines)));
+          const lookahead = upcoming.length > 0 ? prepareChunk(upcoming).catch(() => null) : null;
 
+          playingLinesRef.current = lines.map((l) => l.text);
           await playPrepared(current);
-          // Only count a sentence as "heard" if it wasn't the one force-cut
+          playingLinesRef.current = [];
+          // Only count a chunk as "heard" if it wasn't the one force-cut
           // mid-play by an interruption (stopSpeaking force-resolves the
           // pending playPrepared(), but suppressNarrationRef is already set
-          // by then).
-          if (!suppressNarrationRef.current) spokenThisTurnRef.current.push(next.text);
+          // by then). The barge-in itself credits whichever of its sentences
+          // had finished — see handleTalkToggle.
+          if (!suppressNarrationRef.current) spokenThisTurnRef.current.push(...lines.map((l) => l.text));
 
           if (lookahead) {
             const result = await lookahead;
@@ -1830,11 +1859,12 @@ export function DMConsolePage() {
             // outright, so `upcoming` — captured from the OLD array — no
             // longer matches what's actually next (or there's nothing next
             // at all) once that's happened. Using a stale lookahead result
-            // for whatever's next now would attach the wrong line's audio to
-            // it, so discard it instead and let the next loop iteration
-            // prepare fresh.
-            if (sentenceQueueRef.current[0] === upcoming) {
-              prepared = result;
+            // for whatever's next now would attach the wrong lines' audio to
+            // them, so discard it instead and let the next loop iteration
+            // prepare fresh. Checked again at the top of the loop, since the
+            // beat below is another window for the queue to change.
+            if (queueStartsWith(sentenceQueueRef.current, upcoming)) {
+              prepared = { lines: upcoming, speech: result };
             } else {
               discardPrepared(result);
             }
@@ -1855,6 +1885,9 @@ export function DMConsolePage() {
           // restart — with the queue still filling up behind it.
           console.error('[tts] drain aborted', e);
         } finally {
+          // A stop during the beat can leave a prepared chunk nobody will play.
+          if (prepared) discardPrepared(prepared.speech);
+          playingLinesRef.current = [];
           drainingPromiseRef.current = null;
         }
       })();
@@ -1978,7 +2011,7 @@ export function DMConsolePage() {
     if (live.current.dmProvider === 'claude') {
       ensureClaudeConnected().then((connected) => {
         if (!connected) return;
-        invoke('warmup_dm_session', { campaignId: activeCampaignId }).catch((e) =>
+        invoke('warmup_dm_session', { campaignId: activeCampaignId, model: useSettingsStore.getState().dmClaudeModel }).catch((e) =>
           console.warn('DM session warmup failed (first turn will just be slower):', e)
         );
         // Backfill a voice for any NPC in entities.md that doesn't have one yet
@@ -2050,6 +2083,22 @@ export function DMConsolePage() {
     // players keep getting cheerful acks for actions no listener will ever receive.
     return () => { invoke('set_console_listening', { listening: false }).catch(() => {}); };
   }, []);
+
+  // Switching the live Claude model mid-campaign: the prompt cache is per
+  // model, so the campaign's warm cache is worth nothing to the new one and the
+  // next turn would pay the full cold start the campaign-load warmup exists to
+  // avoid. Re-warm for the new model now instead. Skips the first render — the
+  // campaign effect above already warms for whatever model is selected then.
+  const warmedModelRef = React.useRef(dmClaudeModel);
+  React.useEffect(() => {
+    if (warmedModelRef.current === dmClaudeModel) return;
+    warmedModelRef.current = dmClaudeModel;
+    if (!activeCampaignId || live.current.dmProvider !== 'claude') return;
+    invoke('warmup_dm_session', { campaignId: activeCampaignId, model: dmClaudeModel }).catch((e) =>
+      console.warn('DM session warmup failed (first turn will just be slower):', e)
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dmClaudeModel]);
 
   // F5 voice engine: probe the GPU (gates the enable control), check whether the
   // runtime is already installed, and subscribe to install-progress events.
@@ -2495,7 +2544,7 @@ export function DMConsolePage() {
       // Nothing else is connected. Claude until it genuinely stops is better than
       // refusing the turn, and dm.rs reports the limit plainly when it lands.
     }
-    return invoke<DmReply>('ask_dm', { prompt, sessionId, campaignId, effort });
+    return invoke<DmReply>('ask_dm', { prompt, sessionId, campaignId, effort, model: useSettingsStore.getState().dmClaudeModel });
   }
 
   /** Gemini, then Codex, then a configured local model — in that order, limited
@@ -3157,7 +3206,10 @@ export function DMConsolePage() {
         // Snapshot what the table actually heard BEFORE tearing playback
         // down — the next turn's prompt tells Claude exactly where its
         // cut-off reply stopped being audible (see interruptedTurnRef).
-        interruptedTurnRef.current = { heard: spokenThisTurnRef.current.join(' ') };
+        // The clip playing now may hold several sentences; credit the ones
+        // playback had already got past.
+        const heardOfCurrent = linesHeardSoFar(playingLinesRef.current, currentPlaybackFraction() ?? 0);
+        interruptedTurnRef.current = { heard: [...spokenThisTurnRef.current, ...heardOfCurrent].join(' ') };
         stopSpeakingAndClearQueue();
       } else {
         // A replay (see handleReplayLastResponse) can still be playing here

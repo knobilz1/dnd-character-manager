@@ -1138,6 +1138,21 @@ fn kill_process_tree(pid: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Pure: the Claude model alias a live DM turn runs on. Only the two tiers the
+/// settings offer are accepted — `opus` when asked for, `sonnet` for anything
+/// else, including nothing at all (an older frontend) or a value from a future
+/// build this one doesn't know. Falling back to Sonnet rather than erroring
+/// keeps a bad setting from silencing the table, and rather than passing the
+/// string through keeps the frontend from steering the CLI to an arbitrary
+/// model. Aliases, not versions: the CLI resolves each to the newest model of
+/// that tier, so a new release needs no change here.
+pub(crate) fn live_dm_model(requested: Option<&str>) -> &'static str {
+    match requested.map(str::trim) {
+        Some("opus") => "opus",
+        _ => "sonnet",
+    }
+}
+
 /// Send one turn to the DM. `prompt` is the turn's text (party status + the
 /// spoken line); `session_id` continues a same-sitting conversation when
 /// present; `campaign_id`, when present, points `claude` at that campaign's
@@ -1146,10 +1161,9 @@ fn kill_process_tree(pid: u32) -> Result<(), String> {
 /// the periodic campaign-plan check-in turns (see build_claude_args's doc
 /// comment for the live measurements behind this).
 ///
-/// Forced onto `sonnet` (the latest Sonnet) — this fires on every spoken line,
-/// so it should stay on a fast, cost-effective model rather than whatever the
-/// CLI's own default happens to be. Module ingestion (campaign.rs) is the one
-/// call forced onto `opus` instead, since that only runs once per import.
+/// `model` is the table's choice of tier (see live_dm_model): `sonnet` unless
+/// they picked `opus`. Never the CLI's own default — this fires on every
+/// spoken line, so which model answers is a decision, not an accident.
 #[tauri::command]
 pub async fn ask_dm(
     app: AppHandle,
@@ -1157,7 +1171,9 @@ pub async fn ask_dm(
     session_id: Option<String>,
     campaign_id: Option<String>,
     effort: Option<String>,
+    model: Option<String>,
 ) -> Result<DmReply, String> {
+    let model = live_dm_model(model.as_deref());
     let cwd = match campaign_id {
         Some(id) => Some(campaign::campaign_dir(&app, &id)?),
         None => None,
@@ -1165,7 +1181,7 @@ pub async fn ask_dm(
     let app_for_emit = app.clone();
     tokio::task::spawn_blocking(move || {
         match run_claude_streaming(
-            &app_for_emit, prompt.clone(), session_id, cwd.clone(), Some("sonnet"), effort.as_deref(),
+            &app_for_emit, prompt.clone(), session_id, cwd.clone(), Some(model), effort.as_deref(),
         ) {
             Ok(reply) => Ok(reply),
             // Running out of Claude quota is not a broken app, and it always
@@ -3138,11 +3154,15 @@ pub async fn connect_claude() -> Result<bool, String> {
 /// check-in `medium`); effort doesn't affect what's cached (it's a decoding
 /// parameter, not part of the system prompt), but matching it exactly
 /// avoids any doubt about the cached prefix lining up.
+///
+/// `model` must be the one the next real turn will use: the cache is per
+/// model, so warming Sonnet's does nothing for an Opus turn.
 #[tauri::command]
-pub async fn warmup_dm_session(app: AppHandle, campaign_id: String) -> Result<(), String> {
+pub async fn warmup_dm_session(app: AppHandle, campaign_id: String, model: Option<String>) -> Result<(), String> {
     let cwd = campaign::campaign_dir(&app, &campaign_id)?;
+    let model = live_dm_model(model.as_deref());
     tokio::task::spawn_blocking(move || {
-        run_claude("(warming up — reply with a single word)".to_string(), None, Some(cwd), Some("sonnet"), Some("low"))
+        run_claude("(warming up — reply with a single word)".to_string(), None, Some(cwd), Some(model), Some("low"))
     })
     .await
     .map_err(|e| format!("Warmup task failed: {e}"))??;
@@ -3366,6 +3386,22 @@ mod tests {
         );
     }
 
+
+    /// The live turn's model is the table's setting, but only ever one of the
+    /// two tiers it offers: a missing value (an older frontend) or anything
+    /// unrecognised must land on Sonnet, never on the CLI default and never on
+    /// whatever string arrived.
+    #[test]
+    fn live_dm_model_accepts_only_the_offered_tiers() {
+        use super::live_dm_model;
+        assert_eq!(live_dm_model(Some("opus")), "opus");
+        assert_eq!(live_dm_model(Some(" opus ")), "opus");
+        assert_eq!(live_dm_model(Some("sonnet")), "sonnet");
+        assert_eq!(live_dm_model(None), "sonnet");
+        assert_eq!(live_dm_model(Some("")), "sonnet");
+        assert_eq!(live_dm_model(Some("haiku")), "sonnet");
+        assert_eq!(live_dm_model(Some("claude-some-future-model")), "sonnet");
+    }
 
     #[test]
     fn build_claude_args_base_case_has_no_resume_model_or_effort() {

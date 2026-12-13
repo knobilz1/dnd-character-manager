@@ -659,11 +659,17 @@ pub async fn warmup_tts(app: AppHandle) -> Result<(), String> {
 /// against kokoro-onnx's own `create()` signature), so this fakes it the
 /// classic, dependency-free way: reinterpret_wav_sample_rate makes playback
 /// read the WAV at a different rate than it was actually synthesized at,
-/// which shifts pitch and tempo together (the "chipmunk"/"slowed-down"
-/// effect) — a well-established stand-in for true pitch-only shifting when
-/// the alternative is pulling in a full DSP/resampling library. Pure WAV
-/// post-processing, identical regardless of which engine produced the
-/// audio — unchanged from when this ran against Piper's output. Three
+/// which shifts pitch and tempo together. The tempo half is now undone
+/// BEFORE synthesis rather than lived with: pitch_compensated_speed asks the
+/// engine for a correspondingly slower (or faster) delivery, so the rate
+/// trick brings the line back to its normal pace with only the pitch moved.
+/// Before that, a "small" creature talked 25% faster than everyone else and a
+/// "large" one 22% slower — the chipmunk / slowed-tape sound, measured on the
+/// app's own Kokoro 2026-12-13. Rate-shifting moves the formants along with
+/// the pitch, and that half is kept on purpose: it is what makes a voice sound
+/// like a smaller or larger throat rather than the same throat singing higher
+/// or lower, which is the point of a size tag. Still pure WAV post-processing
+/// plus one speed number, the same for either engine. Three
 /// tiers, not two: `"small"` (gnomes, halflings, kobolds — an actually
 /// Small creature) speeds up + raises pitch; `"large"` (ogres, trolls, hill
 /// giants and up, most adult dragons — an actually Large-or-bigger
@@ -697,6 +703,103 @@ fn pitch_factor(pitch: Option<&str>, voice_id: &str) -> f64 {
         Some("large") => 0.82,
         _ => 1.0,
     }
+}
+
+/// Slowest native speed either engine is ever asked for. kokoro-onnx's
+/// `create()` asserts `speed >= 0.5`, and a failed assert there is a lost line
+/// (the worker prints ERROR, no file appears, the call times out), so a "small"
+/// voice at the slowest pace must stop here rather than ask for less.
+const MIN_NATIVE_SPEED: f64 = 0.5;
+
+/// Kokoro clip length against its `speed` input, relative to the length at
+/// speed 1.0 — the median over 5 voices × 5 lines, measured 2026-12-13 on the
+/// app's own model and version (kokoro-onnx 0.4.7, kokoro-v1.0.fp16.onnx).
+/// Kokoro does NOT stretch time evenly: slowing down lengthens a clip more
+/// than proportionally and speeding up shortens it less (fitted exponents ~1.4
+/// and ~0.66, with a visible step between 0.80 and 0.85), so `native / factor`
+/// left a compensated "small" line 11-12% slow. Across those 25 clips each
+/// point's 10th-90th percentile stayed within about ±4% of the median, which
+/// is how close the compensation gets for any one line. Interpolated, never
+/// extrapolated — pitch_compensated_speed clamps into this range. Re-measure
+/// (scratch script: synthesize a few lines per voice at each speed, divide by
+/// the speed-1.0 length, take medians) if the Kokoro model or version changes.
+const KOKORO_DURATION_BY_SPEED: &[(f64, f64)] = &[
+    (0.50, 2.101),
+    (0.55, 1.933),
+    (0.60, 1.743),
+    (0.65, 1.594),
+    (0.70, 1.490),
+    (0.75, 1.359),
+    (0.80, 1.322),
+    (0.85, 1.168),
+    (0.90, 1.071),
+    (0.95, 1.031),
+    (1.00, 1.000),
+    (1.05, 0.954),
+    (1.10, 0.933),
+    (1.15, 0.905),
+    (1.20, 0.886),
+];
+
+/// Pure: interpolates KOKORO_DURATION_BY_SPEED at `speed` (clamped to the
+/// table's range).
+fn kokoro_relative_duration(speed: f64) -> f64 {
+    let table = KOKORO_DURATION_BY_SPEED;
+    let s = speed.clamp(table[0].0, table[table.len() - 1].0);
+    for pair in table.windows(2) {
+        let ((s0, d0), (s1, d1)) = (pair[0], pair[1]);
+        if s <= s1 {
+            return d0 + (d1 - d0) * (s - s0) / (s1 - s0);
+        }
+    }
+    table[table.len() - 1].1
+}
+
+/// Pure: the native speed to synthesize at so that, after
+/// reinterpret_wav_sample_rate plays the clip `factor` times faster (raising
+/// the pitch) or slower (lowering it), the line lands back at the pace
+/// `native_speed` would have given it — pitch moves, tempo doesn't. See
+/// pitch_factor for why. The two engines need different answers:
+///
+/// - F5 sets a clip's generated length to exactly ref_len/ref_chars × chars /
+///   speed (f5-tts 1.1.21, utils_infer.py `_infer_basic`), so dividing by the
+///   factor is exact.
+/// - Kokoro is uneven (see KOKORO_DURATION_BY_SPEED), so the speed is read off
+///   the measured curve: the one whose clip is `factor` times as long as
+///   `native_speed`'s.
+///
+/// Clamped to [MIN_NATIVE_SPEED, MAX_NATIVE_SPEED] like every speed this app
+/// requests: a "large" voice at the Fast preset would need a speed past the
+/// word-dropping ceiling, so it comes out a little slower than asked instead —
+/// a slow-talking ogre, not a garbled one.
+fn pitch_compensated_speed(engine: TtsEngine, native_speed: f64, factor: f64) -> f64 {
+    if factor == 1.0 {
+        return native_speed;
+    }
+    let speed = match engine {
+        TtsEngine::F5 => native_speed / factor,
+        TtsEngine::Kokoro => {
+            let want = kokoro_relative_duration(native_speed) * factor;
+            let table = KOKORO_DURATION_BY_SPEED;
+            // Durations fall as speed rises, so walk the segments for the one
+            // that brackets `want`; outside the table, clamp to its ends.
+            if want >= table[0].1 {
+                table[0].0
+            } else if want <= table[table.len() - 1].1 {
+                table[table.len() - 1].0
+            } else {
+                table
+                    .windows(2)
+                    .find(|p| want <= p[0].1 && want >= p[1].1)
+                    .map(|p| {
+                        let ((s0, d0), (s1, d1)) = (p[0], p[1]);
+                        s0 + (s1 - s0) * (d0 - want) / (d0 - d1)
+                    })
+                    .unwrap_or(native_speed)
+            }
+        }
+    };
+    speed.clamp(MIN_NATIVE_SPEED, MAX_NATIVE_SPEED)
 }
 
 /// Rewrites a WAV file's declared sample rate (and matching byte rate) by
@@ -848,23 +951,27 @@ pub async fn speak_text(app: AppHandle, text: String, voice_id: Option<String>, 
         let resolved_id = resolve_voice_id(voice_id.as_deref());
         let native_speed = kokoro_speed_from_pace_factor(speed.unwrap_or(DEFAULT_PACE_FACTOR));
 
+        let factor = pitch_factor(pitch.as_deref(), resolved_id);
+
         // Copy the engine out and release the lock before the (multi-second)
         // synthesis, so toggling the engine mid-turn never blocks on a call.
+        // The synthesis speed is per engine: the two stretch time differently
+        // (see pitch_compensated_speed), so the F5→Kokoro fallback recomputes it.
         let engine = *active_engine().lock().unwrap();
         let bytes = match engine {
-            TtsEngine::F5 => match synthesize_f5(&app, resolved_id, native_speed, &text) {
+            TtsEngine::F5 => match synthesize_f5(&app, resolved_id, pitch_compensated_speed(TtsEngine::F5, native_speed, factor), &text) {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     // F5 selected but unavailable/failed (runtime not installed,
                     // GPU gone, worker error) — never go silent; use Kokoro.
                     log::warn!("F5 synthesis unavailable ({e}); falling back to Kokoro");
-                    synthesize_kokoro(&app, resolved_id, native_speed, &text)?
+                    synthesize_kokoro(&app, resolved_id, pitch_compensated_speed(TtsEngine::Kokoro, native_speed, factor), &text)?
                 }
             },
-            TtsEngine::Kokoro => synthesize_kokoro(&app, resolved_id, native_speed, &text)?,
+            TtsEngine::Kokoro => synthesize_kokoro(&app, resolved_id, pitch_compensated_speed(TtsEngine::Kokoro, native_speed, factor), &text)?,
         };
         let bytes = fade_wav_edges(&bytes, EDGE_FADE_MS);
-        let bytes = reinterpret_wav_sample_rate(&bytes, pitch_factor(pitch.as_deref(), resolved_id));
+        let bytes = reinterpret_wav_sample_rate(&bytes, factor);
         Ok(STANDARD.encode(bytes))
     })
     .await
@@ -2228,6 +2335,62 @@ mod tests {
         let gruff = pitch_factor(Some("gruff"), "female-us-1");
         let large = pitch_factor(Some("large"), "female-us-1");
         assert!(large < gruff && gruff < 1.0, "expected 0 < large < gruff < 1.0, got large={large}, gruff={gruff}");
+    }
+
+    #[test]
+    fn kokoro_duration_table_falls_strictly_as_speed_rises() {
+        // pitch_compensated_speed inverts this curve; a flat or rising stretch
+        // would make "the speed whose clip is this long" ambiguous.
+        for pair in KOKORO_DURATION_BY_SPEED.windows(2) {
+            assert!(pair[1].0 > pair[0].0 && pair[1].1 < pair[0].1, "not strictly falling: {pair:?}");
+        }
+        assert!(KOKORO_DURATION_BY_SPEED.iter().any(|&(s, d)| s == 1.0 && d == 1.0), "the table is relative to speed 1.0");
+    }
+
+    #[test]
+    fn pitch_compensated_speed_is_unchanged_without_a_pitch_shift() {
+        for engine in [TtsEngine::Kokoro, TtsEngine::F5] {
+            assert_eq!(pitch_compensated_speed(engine, 0.87, 1.0), 0.87);
+        }
+    }
+
+    #[test]
+    fn pitch_compensated_speed_cancels_the_tempo_change_of_the_rate_trick() {
+        // The rate trick plays a clip `factor` times faster; the compensated
+        // speed must make the clip `factor` times LONGER first, so the line
+        // ends up as long as an unpitched one. Raising the pitch therefore
+        // needs a slower delivery, lowering it a faster one.
+        let native = kokoro_speed_from_pace_factor(DEFAULT_PACE_FACTOR);
+        for tag in ["small", "gruff", "large"] {
+            let factor = pitch_factor(Some(tag), "male-us-1");
+
+            let f5 = pitch_compensated_speed(TtsEngine::F5, native, factor);
+            assert!((native / f5 - factor).abs() < 1e-9, "{tag}: F5 stretches time exactly by 1/speed");
+
+            let kokoro = pitch_compensated_speed(TtsEngine::Kokoro, native, factor);
+            let heard = kokoro_relative_duration(kokoro) / factor;
+            let unpitched = kokoro_relative_duration(native);
+            assert!((heard / unpitched - 1.0).abs() < 0.01, "{tag}: Kokoro line would play {:+.1}% off its normal length", (heard / unpitched - 1.0) * 100.0);
+
+            if factor > 1.0 {
+                assert!(kokoro < native && f5 < native, "{tag}: a raised pitch needs a slower delivery");
+            } else {
+                assert!(kokoro > native && f5 > native, "{tag}: a lowered pitch needs a faster delivery");
+            }
+        }
+    }
+
+    #[test]
+    fn pitch_compensated_speed_never_leaves_the_engines_safe_range() {
+        // "large" at the Fast preset would need a speed past the word-dropping
+        // ceiling; "small" at Very slow would need one below Kokoro's 0.5
+        // assert. Both must clamp, not pass through.
+        let fast = kokoro_speed_from_pace_factor(0.85);
+        let very_slow = kokoro_speed_from_pace_factor(1.60);
+        for engine in [TtsEngine::Kokoro, TtsEngine::F5] {
+            assert_eq!(pitch_compensated_speed(engine, fast, pitch_factor(Some("large"), "male-us-1")), MAX_NATIVE_SPEED);
+            assert!(pitch_compensated_speed(engine, very_slow, pitch_factor(Some("small"), "male-us-1")) >= MIN_NATIVE_SPEED);
+        }
     }
 
     /// A minimal, canonical 44-byte-header PCM WAV — mirrors the shape

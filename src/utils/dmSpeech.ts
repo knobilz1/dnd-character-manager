@@ -532,6 +532,17 @@ export async function previewVoice(text: string, voiceId?: string, pitch?: strin
   return speakWithBrowserTTS(sanitizeForTTS(text));
 }
 
+/** How far (0..1) the clip playing right now has got, or null when no clip is
+ *  playing or its length isn't known yet. DMConsolePage voices several
+ *  sentences in one clip, so a barge-in reads this BEFORE stopSpeaking() to
+ *  tell the DM which of that clip's sentences the table actually heard. */
+export function currentPlaybackFraction(): number | null {
+  if (!currentAudio) return null;
+  const { currentTime, duration } = currentAudio;
+  if (!Number.isFinite(duration) || duration <= 0) return null;
+  return Math.min(1, Math.max(0, currentTime / duration));
+}
+
 export function stopSpeaking(): void {
   if (currentAudio) { currentAudio.pause(); currentAudio = null; }
   if ('speechSynthesis' in window) window.speechSynthesis.cancel();

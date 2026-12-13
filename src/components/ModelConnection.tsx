@@ -24,6 +24,7 @@ import { EngineAccounts } from './EngineAccounts';
 export function ModelConnectionSettings() {
   const {
     dmProvider, setDmProvider,
+    dmClaudeModel, setDmClaudeModel,
     localLlmBaseUrl, setLocalLlmBaseUrl,
     localLlmModel, setLocalLlmModel,
     localLlmHistoryTurns, setLocalLlmHistoryTurns,
@@ -75,6 +76,28 @@ export function ModelConnectionSettings() {
           <option value="local">Local LLM (Ollama / LM Studio / llama.cpp server…)</option>
         </select>
       </div>
+      {/* Tier, not version: the CLI's aliases follow the newest Sonnet/Opus by
+          themselves (dm.rs's live_dm_model). Sonnet stays the default — every
+          spoken line waits on this call. Switching re-warms the cache (see
+          DMConsolePage's warmup_dm_session effect), so only the first turn on
+          the new model pays for reading the campaign in. */}
+      {dmProvider === 'claude' && (
+        <div>
+          <label className="block text-xs text-slate-400 mb-1">Claude model for live turns</label>
+          <select
+            value={dmClaudeModel}
+            onChange={(e) => setDmClaudeModel(e.target.value as 'sonnet' | 'opus')}
+            className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white focus:outline-none focus:border-red-600"
+          >
+            <option value="sonnet">Sonnet (faster, the default)</option>
+            <option value="opus">Opus (stronger, slower)</option>
+          </select>
+          <p className="text-xs text-slate-500 mt-1">
+            Always the newest model of that tier. Opus tends to write and rule better, but the table waits longer for
+            each reply and it uses up your Claude plan faster.
+          </p>
+        </div>
+      )}
       {/* Only the Claude path streams (dm.rs's run_claude_streaming); the others
           return the finished turn in one piece. That is a real downgrade at a
           live table — the pause before anyone hears anything is the whole turn

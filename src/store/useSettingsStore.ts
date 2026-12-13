@@ -64,6 +64,15 @@ interface SettingsState {
    *  previously stored value is still valid. */
   dmProvider: 'claude' | 'local' | 'codex' | 'gemini';
   setDmProvider: (v: 'claude' | 'local' | 'codex' | 'gemini') => void;
+  /** Which Claude model answers LIVE turns when dmProvider is `claude`. The
+   *  CLI aliases always resolve to the newest model of that tier, so this picks
+   *  a tier, not a version. Sonnet is the default because every spoken line
+   *  waits on it; Opus writes better but answers slower and spends the
+   *  subscription faster. Ingestion is unaffected — it has its own pinned
+   *  tiers (campaign.rs). A new key with a default needs no persist migration:
+   *  an older stored blob simply lacks it and the default fills in. */
+  dmClaudeModel: 'sonnet' | 'opus';
+  setDmClaudeModel: (v: 'sonnet' | 'opus') => void;
   localLlmBaseUrl: string;
   setLocalLlmBaseUrl: (v: string) => void;
   localLlmModel: string;
@@ -164,6 +173,8 @@ export const useSettingsStore = create<SettingsState>()(
       },
       dmProvider: 'claude',
       setDmProvider: (v) => set({ dmProvider: v }),
+      dmClaudeModel: 'sonnet',
+      setDmClaudeModel: (v) => set({ dmClaudeModel: v }),
       localLlmBaseUrl: 'http://localhost:11434',
       setLocalLlmBaseUrl: (v) => set({ localLlmBaseUrl: v }),
       localLlmModel: '',
