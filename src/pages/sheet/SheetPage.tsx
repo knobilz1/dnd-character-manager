@@ -29,6 +29,7 @@ import { TableCameraButton } from '../../components/TableCameraButton';
 import { TableControllerButton } from '../../components/TableControllerButton';
 import { SendToDmButton } from '../../components/SendToDmButton';
 import { DmSyncOfferDialog } from '../../components/DmSyncOffer';
+import { DmUpdateNotice } from '../../components/DmUpdateNotice';
 import { InspirationOverlay } from '../../components/InspirationOverlay';
 import { YouAreDeadOverlay } from '../../components/YouAreDeadOverlay';
 import { useSnapshotStore } from '../../store/useSnapshotStore';
@@ -673,6 +674,7 @@ export function SheetPage() {
               looking for, because a returning player doesn't know to look.
               Never shown on a borrowed sheet: that IS the DM's copy. */}
           {!isBorrowed && <DmSyncOfferDialog character={character} />}
+          <DmUpdateNotice />
           <Tabs
             tabs={[
               { id: 'combat', label: 'Combat' },

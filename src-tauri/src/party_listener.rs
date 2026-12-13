@@ -329,6 +329,53 @@ fn shared_characters() -> &'static Mutex<HashMap<String, serde_json::Value>> {
     SHARED.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Changes the DM has applied to each party member (damage, healing, conditions),
+/// waiting for that character's sheet to pick them up on its narration poll. Keyed by
+/// character name. The console numbers them and decides what they mean (see
+/// dmSheetUpdates.ts); this map only stores and filters, so the rules for applying
+/// them live in one language.
+fn sheet_updates() -> &'static Mutex<HashMap<String, Vec<serde_json::Value>>> {
+    static UPDATES: OnceLock<Mutex<HashMap<String, Vec<serde_json::Value>>>> = OnceLock::new();
+    UPDATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Per character. A sheet that stays closed through more changes than this still has
+/// them in the DM's copy; it just won't be walked through them one by one.
+const MAX_SHEET_UPDATES_PER_CHARACTER: usize = 100;
+
+/// The updates a sheet at (`epoch`, `since`) hasn't taken yet. A sheet whose cursor is
+/// from another run of the DM's app — numbering starts again at 1 — has taken none.
+fn sheet_updates_after(list: &[serde_json::Value], epoch: &str, since: u64) -> Vec<serde_json::Value> {
+    list.iter()
+        .filter(|u| {
+            let same_run = u.get("epoch").and_then(serde_json::Value::as_str) == Some(epoch);
+            let seq = u.get("seq").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            !same_run || seq > since
+        })
+        .cloned()
+        .collect()
+}
+
+/// Queue one change the DM applied to a party member, for their sheet to collect.
+#[tauri::command]
+pub fn queue_sheet_update(update: serde_json::Value) -> Result<(), String> {
+    let name = update.get("name").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+    if name.trim().is_empty()
+        || update.get("epoch").and_then(serde_json::Value::as_str).is_none()
+        || update.get("seq").and_then(serde_json::Value::as_u64).is_none()
+    {
+        return Err("A sheet update needs a name, epoch and seq.".into());
+    }
+    let mut all = sheet_updates().lock().unwrap();
+    let list = all.entry(name_key(&name)).or_default();
+    list.push(update);
+    if list.len() > MAX_SHEET_UPDATES_PER_CHARACTER {
+        let excess = list.len() - MAX_SHEET_UPDATES_PER_CHARACTER;
+        list.drain(..excess);
+    }
+    Ok(())
+}
+
 /// The battle map the DM is currently sharing with players — Phase 5 of the
 /// multi-story map work. Unlike the narration log this is NOT a growing
 /// history: it is just the one map on the table right now, replaced wholesale
@@ -631,6 +678,7 @@ fn handle_conn(mut stream: TcpStream, app: &AppHandle) {
         // mean shipping the whole portrait-carrying sheet every few seconds
         // just to find out it hadn't changed.
         let mut your_sheet_updated_at: Option<i64> = None;
+        let mut your_sheet_updates: Vec<serde_json::Value> = Vec::new();
         if let Some(name) = who.as_deref().filter(|n| !n.trim().is_empty()) {
             let key = name_key(name);
             {
@@ -649,6 +697,14 @@ fn handle_conn(mut stream: TcpStream, app: &AppHandle) {
                 .get(&key)
                 .and_then(|c| c.get("updatedAt"))
                 .and_then(serde_json::Value::as_i64);
+            // The DM's changes to this character the sheet hasn't taken yet. The sheet
+            // says where it is (`sheetEpoch`, `sheetSince`); an older build that sends
+            // neither gets every queued update and ignores the field.
+            let epoch = parse_query_param(&request_line, "sheetEpoch").unwrap_or_default();
+            let since = parse_query_param(&request_line, "sheetSince").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            if let Some(list) = sheet_updates().lock().unwrap().get(&key) {
+                your_sheet_updates = sheet_updates_after(list, &epoch, since);
+            }
         }
         let log = narration_log().lock().unwrap();
         let entries = entries_since(&log.entries, since);
@@ -663,6 +719,7 @@ fn handle_conn(mut stream: TcpStream, app: &AppHandle) {
             "latest": latest,
             "proxyFor": proxy_for,
             "yourSheetUpdatedAt": your_sheet_updated_at,
+            "yourSheetUpdates": your_sheet_updates,
         })
         .to_string();
         return write_response(&mut stream, 200, &body, "application/json");
@@ -1555,6 +1612,32 @@ mod tests {
 
         let since_latest = entries_since(&log.entries, 3);
         assert!(since_latest.is_empty());
+    }
+
+    #[test]
+    fn a_sheet_gets_only_the_dm_changes_it_has_not_taken() {
+        let u = |epoch: &str, seq: u64| serde_json::json!({ "epoch": epoch, "seq": seq, "name": "Mira", "changes": [] });
+        let list = vec![u("run2", 1), u("run2", 2), u("run2", 3)];
+        let seqs = |v: Vec<serde_json::Value>| v.iter().map(|x| x["seq"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(seqs(sheet_updates_after(&list, "run2", 1)), vec![2, 3], "past its cursor in this run");
+        assert_eq!(seqs(sheet_updates_after(&list, "run2", 3)), Vec::<u64>::new(), "up to date");
+        // The DM's app restarted since this sheet last synced: numbering began again, so
+        // seq 2 of this run is NOT covered by seq 7 of the last one.
+        assert_eq!(seqs(sheet_updates_after(&list, "run1", 7)), vec![1, 2, 3]);
+        assert_eq!(seqs(sheet_updates_after(&list, "", 0)), vec![1, 2, 3], "a sheet that never synced");
+    }
+
+    #[test]
+    fn queued_sheet_updates_are_validated_and_bounded_per_character() {
+        assert!(queue_sheet_update(serde_json::json!({ "epoch": "e", "seq": 1 })).is_err(), "no name");
+        assert!(queue_sheet_update(serde_json::json!({ "name": "Q", "seq": 1 })).is_err(), "no epoch");
+        for seq in 1..=(MAX_SHEET_UPDATES_PER_CHARACTER as u64 + 5) {
+            queue_sheet_update(serde_json::json!({ "epoch": "e", "seq": seq, "name": "  Queue Test ", "changes": [] })).unwrap();
+        }
+        let all = sheet_updates().lock().unwrap();
+        let list = all.get("queue test").expect("keyed like every other per-character map");
+        assert_eq!(list.len(), MAX_SHEET_UPDATES_PER_CHARACTER);
+        assert_eq!(list[0]["seq"], 6, "the oldest go first");
     }
 
     #[test]

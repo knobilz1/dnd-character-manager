@@ -617,7 +617,10 @@ export function parseDmReply(reply: string): { narration: string; actions: DmAct
   }
 }
 
-function findIndex(party: Character[], name: string): number {
+/** Which party member a name in a dm-action means: exact (case-insensitive) first,
+ *  then the first whose name starts with it ("Mira" for "Mira Thorne"). Exported so
+ *  dmSheetUpdates.ts attributes each change to the same character this file changed. */
+export function findPartyIndex(party: Character[], name: string): number {
   const key = name.trim().toLowerCase();
   const exact = party.findIndex((c) => c.name.trim().toLowerCase() === key);
   if (exact !== -1) return exact;
@@ -629,7 +632,7 @@ function findIndex(party: Character[], name: string): number {
  *  than applied as-is, with a warning surfaced to the DM operator. Mainly a
  *  defense against weaker local models (see local_llm.rs), but applies to
  *  either provider since it's cheap and never wrong to have. */
-const MAX_PLAUSIBLE_AMOUNT = 999;
+export const MAX_PLAUSIBLE_AMOUNT = 999;
 
 export interface ApplyDmActionsResult {
   updated: Character[];
@@ -649,7 +652,7 @@ export function applyDmActions(party: Character[], actions: DmActionSet): ApplyD
   const warnings: string[] = [];
 
   const mutate = (name: string, fn: (c: Character) => Character) => {
-    const idx = findIndex(next, name);
+    const idx = findPartyIndex(next, name);
     if (idx === -1) {
       warnings.push(`Skipped an action for unknown character "${name}".`);
       return;

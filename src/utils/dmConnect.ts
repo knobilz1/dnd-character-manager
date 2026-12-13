@@ -15,6 +15,7 @@
 import { fetch as tauriFetch } from '@tauri-apps/plugin-http';
 import { useSettingsStore } from '../store/useSettingsStore';
 import type { Character } from '../types';
+import { parseDmSheetUpdates, type DmSheetUpdate, type DmSyncCursor } from './dmSheetUpdates';
 
 export const DM_DEFAULT_PORT = 7777;
 
@@ -182,23 +183,29 @@ export async function fetchNarrationSince(
   since: number,
   ip: string,
   who?: string,
-): Promise<{ entries: NarrationEntry[]; latest: number; proxyFor: string[]; yourSheetUpdatedAt: number | null }> {
+  /** Where the open sheet is in the DM's changes to it (Character.dmSync), so only
+   *  what it hasn't taken comes back. See dmSheetUpdates.ts. */
+  sheetCursor?: DmSyncCursor,
+): Promise<{ entries: NarrationEntry[]; latest: number; proxyFor: string[]; yourSheetUpdatedAt: number | null; yourSheetUpdates: DmSheetUpdate[] }> {
   // `who` turns a poll this device was making anyway into presence for the
   // DM's roll call — there's no separate heartbeat and no announce. It also
   // brings back `proxyFor`: the absent characters this device has been asked
   // to run tonight. Both are additive; an older DM build just ignores the
   // parameter and returns no proxyFor.
-  const suffix = who?.trim() ? `&who=${encodeURIComponent(who.trim())}` : '';
+  const cursor = sheetCursor ? `&sheetEpoch=${encodeURIComponent(sheetCursor.epoch)}&sheetSince=${sheetCursor.seq}` : '';
+  const suffix = who?.trim() ? `&who=${encodeURIComponent(who.trim())}${cursor}` : '';
   const res = await tauriFetch(`${dmBaseUrl(ip)}/narration?since=${since}${suffix}`, { method: 'GET', headers: dmHeaders(), connectTimeout: 5000 });
   if (!res.ok) throw dmError(res.status);
   const j = (await res.json()) as {
-    entries?: NarrationEntry[]; latest?: number; proxyFor?: string[]; yourSheetUpdatedAt?: number | null;
+    entries?: NarrationEntry[]; latest?: number; proxyFor?: string[]; yourSheetUpdatedAt?: number | null; yourSheetUpdates?: unknown;
   };
   return {
     entries: j.entries ?? [],
     latest: j.latest ?? since,
     proxyFor: j.proxyFor ?? [],
     yourSheetUpdatedAt: j.yourSheetUpdatedAt ?? null,
+    // An older DM build sends none; a malformed one is dropped, never half-applied.
+    yourSheetUpdates: parseDmSheetUpdates(j.yourSheetUpdates),
   };
 }
 

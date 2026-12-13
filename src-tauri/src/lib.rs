@@ -82,6 +82,7 @@ pub fn run() {
       party_listener::present_players,
       party_listener::set_proxy_assignments,
       party_listener::set_shared_characters,
+      party_listener::queue_sheet_update,
       campaign::list_campaigns,
       campaign::set_campaigns_archived,
       campaign::delete_campaigns,

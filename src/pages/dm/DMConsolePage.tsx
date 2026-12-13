@@ -23,6 +23,7 @@ import { parseDmReply, applyDmActions, applyBattleLog, maskInitiativeForPlayers,
 import type { BattleLog, BattleMode, PlacedEffect } from '../../utils/dmActions';
 import { loadMonsterIndex, statBlocksForBattle, type StatBlockBatch } from '../../utils/monsterStatBlocks';
 import { spellTextForTurn } from '../../utils/spellText';
+import { dmUpdateLog, reapplyPendingDmUpdates, sheetChangesFromTurn } from '../../utils/dmSheetUpdates';
 import { serializeBattle, parseSavedBattle } from '../../utils/savedBattle';
 import { resolvePlacedEffect, isExpired } from '../../utils/effectStyle';
 import { disputedCells } from '../../utils/boardCrossCheck';
@@ -2344,8 +2345,12 @@ export function DMConsolePage() {
     // .then() on the promise directly works regardless of timing — it always
     // fires exactly once, whenever the promise resolves.
     const unlisten = listen<Character>('dm-party-character', (event) => {
-      upsert(event.payload);
-      syncPartyMemberToCampaign(event.payload);
+      // A sheet saved before the DM's latest changes to it reached the player (a slot
+      // ticked off while the ogre's hit was still on its way) would erase them. Put
+      // them back on top; the sheet's dmSync says which it already has.
+      const sheet = reapplyPendingDmUpdates(event.payload, dmUpdateLog.all());
+      upsert(sheet);
+      syncPartyMemberToCampaign(sheet);
       // A sheet just arrived from their device, so they're here after all —
       // drop any absence marked for them at roll call. Someone who turns up
       // late shouldn't spend the rest of the night described to the DM as
@@ -2848,6 +2853,13 @@ export function DMConsolePage() {
 
       if (actions) {
         const { updated, warnings } = applyDmActions(live.current.party, actions);
+        // The same changes, on their way to each player's own sheet (dmSheetUpdates.ts).
+        // Without this the DM's copy was the only one that took the hit, and the player's
+        // next unrelated edit pushed their untouched HP straight back over it.
+        for (const { name, changes } of sheetChangesFromTurn(actions, live.current.party, updated)) {
+          invoke('queue_sheet_update', { update: dmUpdateLog.record(name, changes) })
+            .catch((e) => console.warn(`Could not queue ${name}'s sheet update:`, e));
+        }
         updated.forEach((c, i) => { if (c !== live.current.party[i]) upsert(c); });
         // Just the apply-side warnings: the parse ones were posted above, and folding them
         // in again produced a second, differently-worded notice saying the same thing.

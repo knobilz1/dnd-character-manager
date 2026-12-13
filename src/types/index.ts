@@ -768,6 +768,11 @@ export interface Character {
   id: string;
   createdAt: number;
   updatedAt: number;
+  /** The last change from the DM's console this sheet has taken in (damage, healing,
+   *  conditions the DM applied — see dmSheetUpdates.ts). It rides along on every push,
+   *  so the DM can tell whether an arriving sheet already has a change or predates it.
+   *  `epoch` is one run of the DM's app: its numbering starts again after a restart. */
+  dmSync?: { epoch: string; seq: number };
   name: string;
   playerName: string;
   portrait?: string;

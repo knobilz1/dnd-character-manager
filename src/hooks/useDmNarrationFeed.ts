@@ -3,6 +3,9 @@ import { useSettingsStore } from '../store/useSettingsStore';
 import { fetchNarrationSince, fetchSharedCharacter, type NarrationEntry } from '../utils/dmConnect';
 import { useBorrowedStore } from '../store/useBorrowedStore';
 import { useDmSheetOfferStore } from '../store/useDmSheetOfferStore';
+import { useCharacterStore } from '../store/useCharacterStore';
+import { useDmUpdateNoticeStore } from '../store/useDmUpdateNoticeStore';
+import { applyDmUpdatesToOpenSheet } from '../utils/applyDmSheetUpdates';
 
 const POLL_MS = 3000;
 
@@ -39,8 +42,22 @@ export function useDmNarrationFeed(characterName?: string): NarrationEntry[] {
       if (inFlight) return;
       inFlight = true;
       try {
-        const { entries: fresh, latest, proxyFor, yourSheetUpdatedAt } = await fetchNarrationSince(sinceRef.current, dmIp, characterName);
+        // Where the open sheet is in the DM's changes to it — read fresh each poll, since
+        // applying the last batch moved it.
+        const open = useCharacterStore.getState().character;
+        const cursor = characterName && open && open.name.trim().toLowerCase() === characterName.trim().toLowerCase()
+          ? open.dmSync
+          : undefined;
+        const { entries: fresh, latest, proxyFor, yourSheetUpdatedAt, yourSheetUpdates } =
+          await fetchNarrationSince(sinceRef.current, dmIp, characterName, cursor);
         if (cancelled) return;
+        // Damage, healing and conditions the DM applied to this character, onto the sheet
+        // itself (dmSheetUpdates.ts). Before the DM-restart check below on purpose: those
+        // updates carry their own numbering and don't depend on the narration cursor.
+        if (characterName && yourSheetUpdates.length) {
+          const note = applyDmUpdatesToOpenSheet(characterName, yourSheetUpdates);
+          if (note) useDmUpdateNoticeStore.getState().show(note);
+        }
         // The DM restarted their app: sequence numbers begin again at 1, so the DM's
         // high-water mark is now BEHIND our cursor. Without this the player's device
         // silently waited for seq 38 that would never come and missed the rest of the

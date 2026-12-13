@@ -1288,16 +1288,30 @@ export const useCharacterStore = create<CharacterState>((set, get) => ({
   deactivateWildShape: () =>
     set((s) => s.character ? { character: { ...s.character, activeWildShape: null } } : s),
 
-  damageWildShape: (amount) =>
-    set((s) => {
-      if (!s.character?.activeWildShape) return s;
-      const ws = s.character.activeWildShape;
-      const newHp = Math.max(0, ws.currentHp - amount);
-      // PHB p. 67: when beast HP hits 0, druid simply reverts — excess damage
-      // does NOT carry over to the druid's own HP pool.
-      if (newHp === 0) return { character: { ...s.character, activeWildShape: null } };
-      return { character: { ...s.character, activeWildShape: { ...ws, currentHp: newHp } } };
-    }),
+  damageWildShape: (amount) => {
+    const c = get().character;
+    if (!c?.activeWildShape) return;
+    const ws = c.activeWildShape;
+    // Concentration survives the change of form and any damage still tests it (PHB
+    // p.203) — this path never asked, so a druid hit in beast form kept their spell
+    // without a save. One check for the whole hit, at the DC the whole hit sets, even
+    // when part of it carries over below.
+    const concentrationCheck = c.concentrationSpellId && amount > 0
+      ? { dc: Math.max(10, Math.floor(amount / 2)), damage: amount }
+      : get().concentrationCheck;
+    const left = ws.currentHp - amount;
+    if (left > 0) {
+      set({ character: { ...c, activeWildShape: { ...ws, currentHp: left } }, concentrationCheck });
+      return;
+    }
+    // PHB p.67: reverting because the beast dropped to 0 carries the excess damage over
+    // to the druid ("take 10 damage with 1 hit point left, you revert and take 9"). This
+    // used to say the opposite, so a druid came out of a big hit untouched. The excess
+    // goes through damageHP for temp HP and death saves; the check above stands.
+    set({ character: { ...c, activeWildShape: null } });
+    if (left < 0) get().damageHP(-left);
+    set({ concentrationCheck });
+  },
 
   healWildShape: (amount) =>
     set((s) => {
