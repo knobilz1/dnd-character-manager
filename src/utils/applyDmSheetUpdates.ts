@@ -1,6 +1,6 @@
-import type { Condition } from '../types';
 import { useCharacterStore } from '../store/useCharacterStore';
 import { updatesAfter, type DmSheetUpdate, type SheetChange } from './dmSheetUpdates';
+import { applyConditionText } from './conditionNames';
 
 /**
  * applyDmSheetUpdates.ts — the player's side of dmSheetUpdates.ts: the DM's changes
@@ -15,18 +15,6 @@ import { updatesAfter, type DmSheetUpdate, type SheetChange } from './dmSheetUpd
  * Applying is idempotent: the sheet's `dmSync` cursor moves past each update as it
  * lands, so a poll that brings the same update twice applies it once.
  */
-
-const CONDITIONS: Condition[] = [
-  'Blinded', 'Charmed', 'Deafened', 'Exhaustion', 'Frightened', 'Grappled', 'Incapacitated',
-  'Invisible', 'Paralyzed', 'Petrified', 'Poisoned', 'Prone', 'Restrained', 'Stunned', 'Unconscious',
-];
-
-/** The sheet's own spelling of a condition the DM named ("poisoned" → "Poisoned"), or
- *  null for one the sheet doesn't track (the DM may write "blessed"). */
-export function sheetCondition(name: string): Condition | null {
-  const key = name.trim().toLowerCase();
-  return CONDITIONS.find((c) => c.toLowerCase() === key) ?? null;
-}
 
 /** Applies every update the open sheet hasn't taken yet and returns a one-line note
  *  for the player, or null when there was nothing new for this sheet. Only touches the
@@ -83,17 +71,13 @@ function applyChange(change: SheetChange): string {
     case 'tempHp':
       store.setTempHP(change.amount);
       return `${change.amount} temporary HP`;
-    case 'addCondition': {
-      const cond = sheetCondition(change.condition);
-      if (!cond) return `${change.condition} (not one your sheet tracks)`;
-      store.addCondition(cond);
-      return `now ${cond}`;
-    }
+    // Same reader as the DM's copy (conditionNames.ts), so the two agree on what
+    // "frightened of the ogre", "Blessed" or "a level of exhaustion" means.
+    case 'addCondition':
     case 'removeCondition': {
-      const cond = sheetCondition(change.condition);
-      if (!cond) return `no longer ${change.condition}`;
-      store.removeCondition(cond);
-      return `no longer ${cond}`;
+      const { character, said } = applyConditionText(c, change.condition, change.kind === 'addCondition');
+      if (character !== c) useCharacterStore.setState({ character });
+      return said ?? '';
     }
     case 'exhaustion':
       store.setExhaustion(change.level as 0 | 1 | 2 | 3 | 4 | 5 | 6);

@@ -7,7 +7,7 @@ import {
   createDmUpdateLog, parseDmSheetUpdates, reapplyPendingDmUpdates, sheetChangesFromTurn,
   updatesAfter, type DmSheetUpdate,
 } from './dmSheetUpdates';
-import { applyDmUpdatesToOpenSheet, sheetCondition } from './applyDmSheetUpdates';
+import { applyDmUpdatesToOpenSheet } from './applyDmSheetUpdates';
 
 /**
  * Reported: the DM's damage only ever changed the DM's copy. The player's sheet never
@@ -164,16 +164,29 @@ describe('the update reaches the player\'s sheet', () => {
     expect(useCharacterStore.getState().concentrationCheck).toBeNull();
   });
 
-  it('uses the sheet\'s spelling of a condition, and says so when it has no such condition', () => {
-    expect(sheetCondition(' POISONED ')).toBe('Poisoned');
-    expect(sheetCondition('blessed')).toBeNull();
-    open(build('Mira', { conditions: ['Prone'] }));
-    const note = applyDmUpdatesToOpenSheet('Mira', dmTurn([sheet()], {
-      addCondition: [{ name: 'Mira', condition: 'poisoned' }, { name: 'Mira', condition: 'blessed' }],
+  // Reported: "all conditions should be tracked". The DM's "blessed" used to be dropped
+  // from the sheet — and then from the DM's own copy when the sheet synced back.
+  it('tracks every condition and effect the DM names, exactly as the DM\'s copy does', () => {
+    open(build('Mira', { conditions: ['Prone'], exhaustionLevel: 1 }));
+    const { updated, updates } = dmTurn([sheet()], {
+      addCondition: [
+        { name: 'Mira', condition: 'frightened of the ogre' },
+        { name: 'Mira', condition: 'blessed' },
+        { name: 'Mira', condition: 'a level of exhaustion' },
+      ],
       removeCondition: [{ name: 'Mira', condition: 'prone' }],
-    }).updates);
-    expect(sheet().conditions).toEqual(['Poisoned']);
-    expect(note).toBe('From the DM: now Poisoned, blessed (not one your sheet tracks), no longer Prone');
+    });
+    const note = applyDmUpdatesToOpenSheet('Mira', updates);
+    expect(sheet().conditions).toEqual(['Frightened', 'Blessed']);
+    expect(sheet().exhaustionLevel).toBe(2);
+    // The two copies agree, so the player's next push changes nothing on the DM's side.
+    expect(updated[0].conditions).toEqual(sheet().conditions);
+    expect(updated[0].exhaustionLevel).toBe(sheet().exhaustionLevel);
+    expect(note).toBe('From the DM: now Frightened, now Blessed, exhaustion 2, no longer Prone');
+
+    // And it comes off again by the DM's shorter name for it.
+    applyDmUpdatesToOpenSheet('Mira', dmTurn([sheet()], { removeCondition: [{ name: 'Mira', condition: 'Bless' }] }, createDmUpdateLog('run2')).updates);
+    expect(sheet().conditions).toEqual(['Frightened']);
   });
 
   it('sets inspiration to what the DM said rather than flipping it', () => {

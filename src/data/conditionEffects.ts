@@ -1,4 +1,4 @@
-import type { Condition } from '../types';
+import type { Condition, ConditionLabel } from '../types';
 
 /**
  * The mechanical half of each condition, in one table.
@@ -64,8 +64,10 @@ export const CONDITION_EFFECTS: Partial<Record<Condition, ConditionEffect>> = {
 /** Conditions the character has that produce a given effect, for both the roll
  *  mode and the tooltip that has to explain it. */
 export function conditionsCausing(
-  conditions: Condition[] | undefined,
+  conditions: readonly ConditionLabel[] | undefined,
   key: keyof Omit<ConditionEffect, 'situational'>,
 ): Condition[] {
-  return (conditions ?? []).filter(c => CONDITION_EFFECTS[c]?.[key]);
+  // A DM's own effect ("Blessed") is tracked on the sheet but has no entry here: only
+  // the 14 change a roll automatically.
+  return (conditions ?? []).filter((c): c is Condition => !!CONDITION_EFFECTS[c as Condition]?.[key]);
 }

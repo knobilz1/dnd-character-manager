@@ -1,5 +1,6 @@
-import type { Character, Condition, DamageType } from '../types';
+import type { Character, DamageType } from '../types';
 import { applyResistance } from './damageResistance';
+import { applyConditionText } from './conditionNames';
 import { hasKnownHp } from './partyHp';
 
 /**
@@ -711,19 +712,14 @@ export function applyDmActions(party: Character[], actions: DmActionSet): ApplyD
     mutate(name, (c) => ({ ...c, tempHP: Math.max(0, tempAmount) }));
   }
 
+  // Through the same reader the player's sheet uses (conditionNames.ts): their next
+  // push replaces this copy, so anything read differently here is gone seconds later.
   for (const { name, condition } of actions.addCondition ?? []) {
-    mutate(name, (c) => (
-      c.conditions.some((x) => x.toLowerCase() === condition.toLowerCase())
-        ? c
-        : { ...c, conditions: [...c.conditions, condition as Condition] }
-    ));
+    mutate(name, (c) => applyConditionText(c, condition, true).character);
   }
 
   for (const { name, condition } of actions.removeCondition ?? []) {
-    mutate(name, (c) => ({
-      ...c,
-      conditions: c.conditions.filter((x) => x.toLowerCase() !== condition.toLowerCase()),
-    }));
+    mutate(name, (c) => applyConditionText(c, condition, false).character);
   }
 
   for (const { name, level } of actions.exhaustion ?? []) {

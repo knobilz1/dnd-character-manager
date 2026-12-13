@@ -54,6 +54,11 @@ export type Condition =
   | 'Paralyzed' | 'Petrified' | 'Poisoned' | 'Prone'
   | 'Restrained' | 'Stunned' | 'Unconscious';
 
+/** What a sheet's condition list holds: one of the 14 (which carry mechanics), or any
+ *  other lasting effect in the DM's or player's own words ("Blessed", "Hunter's Mark").
+ *  See utils/conditionNames.ts. */
+export type ConditionLabel = Condition | (string & {});
+
 export type ExhaustionLevel = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 
 export type SpellcastingType = 'full' | 'half' | 'third' | 'pact' | 'none';
@@ -826,7 +831,7 @@ export interface Character {
   tempHP: number;
   maxHP: number;
   deathSaves: DeathSaves;
-  conditions: Condition[];
+  conditions: ConditionLabel[];
   exhaustionLevel: ExhaustionLevel;
   spellSlotsUsed: Record<SlotLevel, number>;
   pactMagic?: PactMagicState;

@@ -14,7 +14,7 @@ import { isPreparedCaster as isPreparedCasterId, SKILL_ABILITY } from '../../dat
 import { armorPenalty } from '../../utils/armorProficiency';
 import { Button, Tabs, Dialog, StatBox, SectionHeader, ThemeToggleButton } from '../../components/ui';
 import { cn } from '../../utils/cn';
-import type { Character, Condition, DamageType, SlotLevel } from '../../types';
+import type { Character, Condition, ConditionLabel, DamageType, SlotLevel } from '../../types';
 import { SpellPanel } from './SpellPanel';
 import { LevelUpDialog } from './LevelUpDialog';
 import { TraitsPanel } from './TraitsPanel';
@@ -1754,6 +1754,16 @@ function CombatTab({ character, round, setRound, hpPercent, hpInput, setHpInput,
   setPathOfBeastForm, setArmorerMode,
   sneakAttackDice, martialArtsDie, rageDamageBonus, kiSaveDC, attacksPerAction, exhaustionD20Penalty }: any) {
   const [expandedCondition, setExpandedCondition] = React.useState<string | null>(null);
+  // Anything that isn't one of the 14 — Bless from the cleric, a curse, Hunter's Mark — in
+  // the player's own words, read the same way as the DM's (conditionNames.ts).
+  const addConditionText = useCharacterStore((s) => s.addConditionText);
+  const [otherCondition, setOtherCondition] = React.useState('');
+  const addOtherCondition = () => {
+    if (!otherCondition.trim()) return;
+    addConditionText(otherCondition);
+    setOtherCondition('');
+    setAddConditionOpen(false);
+  };
 
   /** Open a companion in its own window so it can sit beside the sheet while you run both.
    *  Copies openBorrowedWindow in HomePage — same getByLabel-to-focus (re-opening focuses the
@@ -2282,15 +2292,21 @@ function CombatTab({ character, round, setRound, hpPercent, hpInput, setHpInput,
           <p className="text-slate-500 text-sm mt-3">No active conditions</p>
         ) : (
           <div className="space-y-1.5 mt-1">
-            {character.conditions.map((c: Condition) => (
+            {character.conditions.map((c: ConditionLabel) => (
               <div key={c} className="bg-red-950/40 border border-red-800/60 rounded-lg overflow-hidden">
                 <div className="flex items-center justify-between px-2.5 py-1.5">
-                  <button
-                    onClick={() => setExpandedCondition(expandedCondition === c ? null : c)}
-                    className="text-xs font-semibold text-red-300 hover:text-red-100 transition-colors flex items-center gap-1"
-                  >
-                    <span>{expandedCondition === c ? '▾' : '▸'}</span> {c}
-                  </button>
+                  {CONDITION_DESC[c as Condition] ? (
+                    <button
+                      onClick={() => setExpandedCondition(expandedCondition === c ? null : c)}
+                      className="text-xs font-semibold text-red-300 hover:text-red-100 transition-colors flex items-center gap-1"
+                    >
+                      <span>{expandedCondition === c ? '▾' : '▸'}</span> {c}
+                    </button>
+                  ) : (
+                    // Nothing to expand: the sheet has no rules text for an effect the DM or
+                    // player named, so no arrow promising some.
+                    <span className="text-xs font-semibold text-red-300" title="Tracked effect: no automatic rules on the sheet">{c}</span>
+                  )}
                   <button
                     onClick={() => { removeCondition(c); if (expandedCondition === c) setExpandedCondition(null); }}
                     className="text-xs text-slate-500 hover:text-red-300 transition-colors px-1"
@@ -2299,8 +2315,8 @@ function CombatTab({ character, round, setRound, hpPercent, hpInput, setHpInput,
                     ×
                   </button>
                 </div>
-                {expandedCondition === c && CONDITION_DESC[c] && (
-                  <p className="text-[11px] text-slate-300 leading-relaxed px-2.5 pb-2">{CONDITION_DESC[c]}</p>
+                {expandedCondition === c && CONDITION_DESC[c as Condition] && (
+                  <p className="text-[11px] text-slate-300 leading-relaxed px-2.5 pb-2">{CONDITION_DESC[c as Condition]}</p>
                 )}
               </div>
             ))}
@@ -2332,6 +2348,23 @@ function CombatTab({ character, round, setRound, hpPercent, hpInput, setHpInput,
               Exhaustion (+1)
             </button>
           </div>
+          <form className="mt-3 flex gap-2" onSubmit={(e) => { e.preventDefault(); addOtherCondition(); }}>
+            <input
+              value={otherCondition}
+              onChange={(e) => setOtherCondition(e.target.value)}
+              placeholder="Something else: Blessed, Hunter's Mark…"
+              aria-label="Other condition or effect"
+              maxLength={60}
+              className="flex-1 min-w-0 bg-slate-900 border border-slate-600 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-slate-400"
+            />
+            <button
+              type="submit"
+              disabled={!otherCondition.trim()}
+              className="py-2 px-3 rounded-lg text-sm border border-slate-600 hover:border-slate-400 text-slate-300 hover:text-white transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Add
+            </button>
+          </form>
         </Dialog>
       </div>
 

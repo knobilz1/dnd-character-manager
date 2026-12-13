@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { Character, Condition, DamageType, ExhaustionLevel, InventoryItem, SlotLevel, ASIChoice, AbilityKey, ClassOptionsState, JournalEntry } from '../types';
+import type { Character, Condition, ConditionLabel, DamageType, ExhaustionLevel, InventoryItem, SlotLevel, ASIChoice, AbilityKey, ClassOptionsState, JournalEntry } from '../types';
 import { getRace } from '../data/races';
 import { ALL_FEATS, featGrantedSpells } from '../data/feats';
 import { useLibraryStore } from './useLibraryStore';
@@ -12,6 +12,7 @@ import { computeAlwaysPreparedIds, syncAlwaysPrepared } from '../utils/alwaysPre
 import { chosenAsi } from '../utils/racialAsi';
 import { computeCharacterDerived } from '../hooks/useCharacterDerived';
 import { applyResistance } from '../utils/damageResistance';
+import { applyConditionText } from '../utils/conditionNames';
 import { canAttune } from '../utils/attunement';
 import { effectiveFeatIds } from '../utils/effectiveFeats';
 
@@ -102,7 +103,10 @@ interface CharacterState {
 
   // Conditions
   addCondition: (c: Condition) => void;
-  removeCondition: (c: Condition) => void;
+  /** Any condition or lasting effect in the player's own words ("Blessed", "frightened of
+   *  the dark", "exhaustion"), read the same way as the DM's — see conditionNames.ts. */
+  addConditionText: (text: string) => void;
+  removeCondition: (c: ConditionLabel) => void;
   setExhaustion: (level: ExhaustionLevel) => void;
 
   // Spell slots
@@ -513,6 +517,13 @@ export const useCharacterStore = create<CharacterState>((set, get) => ({
     set((s) => {
       if (!s.character || s.character.conditions.includes(c)) return s;
       return { character: { ...s.character, conditions: [...s.character.conditions, c] } };
+    }),
+
+  addConditionText: (text) =>
+    set((s) => {
+      if (!s.character) return s;
+      const { character } = applyConditionText(s.character, text, true);
+      return character === s.character ? s : { character };
     }),
 
   removeCondition: (c) =>
