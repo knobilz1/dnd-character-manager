@@ -59,6 +59,10 @@ export interface BattleCombatant {
   coord?: HexPosition;
   /** Ongoing effects / readied actions — "concentrating on Bless". */
   notes?: string;
+  /** The SRD creature this combatant IS, when its name doesn't say — "Grukk" → "Bugbear".
+   *  Picks which official stat block the DM is handed (monsterStatBlocks.ts);
+   *  without it the block is matched from `name`. */
+  creature?: string;
 }
 
 /** The whole running state of the current fight — held authoritatively by the
@@ -385,7 +389,8 @@ const isBattleCombatant = (x: unknown): x is BattleCombatant =>
   (x.conditions === undefined || isStrArray(x.conditions)) &&
   (x.position === undefined || isStr(x.position)) &&
   (x.coord === undefined || isHexPosition(x.coord)) &&
-  (x.notes === undefined || isStr(x.notes));
+  (x.notes === undefined || isStr(x.notes)) &&
+  (x.creature === undefined || isStr(x.creature));
 
 /** Copies only known fields, dropping an out-of-set `side` (with a warning)
  *  rather than the whole combatant — same shape as rememberEntity's voiceId
@@ -401,6 +406,7 @@ function cleanCombatant(c: BattleCombatant, warnings: string[]): BattleCombatant
   if (c.position !== undefined) out.position = c.position;
   if (c.coord !== undefined) out.coord = { q: c.coord.q, r: c.coord.r };
   if (c.notes !== undefined) out.notes = c.notes;
+  if (c.creature !== undefined) out.creature = c.creature;
   return out;
 }
 

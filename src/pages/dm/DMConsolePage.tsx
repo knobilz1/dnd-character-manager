@@ -21,6 +21,7 @@ import { cn } from '../../utils/cn';
 import { hasKnownHp } from '../../utils/partyHp';
 import { parseDmReply, applyDmActions, applyBattleLog, maskInitiativeForPlayers, VOICE_CATALOG_IDS, PITCH_TAG_IDS, BATTLE_MODE_LABELS, BATTLE_MODES, isBattleMode } from '../../utils/dmActions';
 import type { BattleLog, BattleMode, PlacedEffect } from '../../utils/dmActions';
+import { loadMonsterIndex, statBlocksForBattle, type StatBlockBatch } from '../../utils/monsterStatBlocks';
 import { resolvePlacedEffect, isExpired } from '../../utils/effectStyle';
 import { disputedCells } from '../../utils/boardCrossCheck';
 import { battleMapToPngDataUrl, battleMapFloorsToPngs, battleMapToPdfBytes, parseBattleMapFloors, parseCellRefToken, floorStairLinks, preloadBattleTileSprites, preloadResolvedTileArt, setActiveTileStyle, type MapTileArt, type MapTerrain, type FloorStairLink } from '../../utils/battleMapRender';
@@ -1399,6 +1400,12 @@ export function DMConsolePage() {
   // `endBattle`; it's fed back every turn via dmPrompt.ts's battleLogStatusText
   // so a long fight can't lose state when the model's context compacts.
   const [battleLog, setBattleLog] = React.useState<BattleLog | null>(null);
+  // Which official stat blocks the DM's CURRENT conversation already holds this fight
+  // (monsterStatBlocks.ts) — SRD creature names, plus `?name` for combatants reported as
+  // unmatched. Each is sent once and then lives in the resumed transcript, so this must be
+  // emptied whenever that stops being true: the fight ends, the sitting ends, the provider
+  // changes (a fresh conversation), or a turn fails over to another engine.
+  const statBlocksSentRef = React.useRef<Set<string>>(new Set());
   // DEV-only escape hatch, same idea as useCreatorStore's `__creator`: the log is React state
   // and never touches disk, so a headless harness has no other way to read what the DM actually
   // recorded — and `environment` is exactly the field whose bugs are invisible from the prose.
@@ -2454,6 +2461,7 @@ export function DMConsolePage() {
       invoke('end_local_dm_session', { sessionId: sessionIdRef.current }).catch(() => {});
     }
     sessionIdRef.current = undefined;
+    statBlocksSentRef.current.clear(); // the new conversation has seen none of them
   }, [dmProvider]);
 
   /** Mirrors the ingestion-provider setting (and the local server address/model
@@ -2670,6 +2678,20 @@ export function DMConsolePage() {
       // Same one-shot for the party's sheet digests, handed over on the first turn
       // after roll call and never repeated.
       const partySheets = pendingPartySheetsRef.current ?? undefined;
+      // The official stat blocks of creatures that joined the fight since the DM last
+      // saw them (monsterStatBlocks.ts). Marked sent below, only once the engine has
+      // taken the turn, like the one-shots above. A failed load means this turn goes
+      // without and the next one tries again — never a reason to hold the table up.
+      let statBlocks: StatBlockBatch | null = null;
+      if (live.current.battleLog?.combatants.length) {
+        try {
+          const index = await loadMonsterIndex();
+          const partyNames = live.current.party.flatMap((c) => [c.name, ...(c.companions ?? []).map((x) => x.name)]);
+          statBlocks = statBlocksForBattle(index, live.current.battleLog, statBlocksSentRef.current, partyNames);
+        } catch (e) {
+          console.warn('Monster stat blocks unavailable this turn:', e);
+        }
+      }
       const prompt = buildTurnPrompt({
         party: live.current.party,
         spokenText,
@@ -2683,6 +2705,7 @@ export function DMConsolePage() {
         interruption,
         absent: live.current.absent,
         partySheets,
+        statBlocks: statBlocks?.text,
       });
       // EVERY turn stays on low effort. This used to bump to medium on plan-check
       // turns; changing effort mid-session throws away the whole prompt cache, so
@@ -2713,6 +2736,10 @@ export function DMConsolePage() {
       pendingPartySheetsRef.current = null;
       pendingPlanDirectiveRef.current = null;
       turnsSincePlanCheckRef.current += 1;
+      // A failed-over turn went to another engine's conversation, which holds none of the
+      // blocks sent before it — start over so whoever answers next gets the full set.
+      if (reply.engine) statBlocksSentRef.current.clear();
+      else for (const key of statBlocks?.keys ?? []) statBlocksSentRef.current.add(key);
 
       if (suppressNarrationRef.current) {
         // Interrupted before this turn finished — stopSpeakingAndClearQueue
@@ -3426,6 +3453,7 @@ export function DMConsolePage() {
       invoke('end_local_dm_session', { sessionId: sessionIdRef.current }).catch(() => {});
     }
     sessionIdRef.current = undefined;
+    statBlocksSentRef.current.clear();
     turnsSincePlanCheckRef.current = Infinity; // a new sitting starts with a fresh plan check-in
     queueRef.current = [];
     setTurns([]);
@@ -4553,6 +4581,9 @@ export function DMConsolePage() {
    */
   function endBattleCleanup() {
     setBattleLog(null);
+    // The next fight resends its creatures' blocks, even a rematch with the same goblins:
+    // by then this fight's copies may be far back in a long transcript.
+    statBlocksSentRef.current.clear();
     // Spell areas die with the fight — stale ones must not bleed onto the next map.
     setPlacedEffects([]);
     refreshTableEffects([]);

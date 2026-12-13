@@ -200,6 +200,7 @@ export function battleLogStatusText(log: BattleLog): string {
   const lines = log.combatants.map((c) => {
     const bits: string[] = [];
     if (c.side) bits.push(c.side);
+    if (c.creature) bits.push(c.creature);
     if (c.hp) bits.push(`HP ${c.hp}`);
     if (c.conditions?.length) bits.push(c.conditions.join(', '));
     if (c.position) bits.push(c.position);
@@ -281,7 +282,10 @@ export function battleLogStatusText(log: BattleLog): string {
  *  It used to cover only the characters the DM itself was running. That left the
  *  DM resolving attacks against present players with no AC, no saves and no
  *  spell DCs — so it stopped mid-fight to ask, or invented them. The table's
- *  secrecy runs the other way: players don't see the DM's side. */
+ *  secrecy runs the other way: players don't see the DM's side.
+ *  `statBlocks` is the other half of that: the official stat blocks of creatures
+ *  that just joined the fight (monsterStatBlocks.ts's statBlocksForBattle), sent
+ *  once per creature per fight, right after the battle log they belong to. */
 export function buildTurnPrompt(opts: {
   party: Character[];
   spokenText: string;
@@ -295,8 +299,9 @@ export function buildTurnPrompt(opts: {
   interruption?: { heard: string };
   absent?: AbsenceMap;
   partySheets?: string;
+  statBlocks?: string;
 }): string {
-  const { party, spokenText, battleMode, speaker, planCheckIn, recalledSession, recalledMap, recalledChapter, battleLog, interruption, absent, partySheets } = opts;
+  const { party, spokenText, battleMode, speaker, planCheckIn, recalledSession, recalledMap, recalledChapter, battleLog, interruption, absent, partySheets, statBlocks } = opts;
   const parts: string[] = [];
   if (interruption) {
     parts.push(interruption.heard
@@ -332,6 +337,7 @@ ${recalledChapter.text}`);
   if (battleLogText) {
     parts.push(`Active battle log (tracked outside your memory, ground truth, given fresh every turn — keep it current via the \`battleLog\` action):\n${battleLogText}`);
   }
+  if (statBlocks) parts.push(statBlocks);
   parts.push(speaker
     ? `The player playing ${speaker} says: ${spokenText}`
     : `The DM (at the table, speaking) says: ${spokenText}`);
