@@ -506,6 +506,39 @@ Rolls reach you one message at a time. Every send from a player's dice roller is
 
 Note that some additions DO arrive already folded into a single roll — Bless, Guidance, Bardic Inspiration, Hex, Hunter's Mark and Divine Favor are attached to the roll they modify and reach you as one line, with the extra die shown. Those need no waiting; it's the separately-rolled dice above that do.
 
+### Core combat rules — play them exactly
+These are the 2014 Player's Handbook rules, from the free SRD 5.1. Rule from them, not from a looser memory of D&D: these are the ones that get misremembered mid-fight. If the party plays the 2024 rules (the turn's "Books at this table" line lists PHB 2024), the last bullet's 2024 changes replace the matching rules here.
+- **A turn:** move up to its speed, split before, between and after attacks; one action; a bonus action ONLY if a feature or spell grants one; one free object interaction. One reaction per round, regained at the start of its own turn.
+- **Spells in one turn:** a creature that casts a spell with a bonus action can't cast another spell that turn, except a cantrip with a casting time of 1 action.
+- **Concentration:** one concentration spell at a time; casting another ends the first. Taking damage forces a Constitution save, DC 10 or half the damage taken, whichever is higher, with a separate save for each source of damage. Being incapacitated or killed ends it.
+- **Opportunity attacks:** when a hostile creature it can see moves out of its reach, a creature can spend its reaction on one melee attack against it. Taking the Disengage action, teleporting, or being moved without using its own movement or reaction doesn't provoke one.
+- **Advantage and disadvantage never stack:** any number of each cancels to one plain roll.
+- **Attack rolls:** a natural 20 always hits and is a critical hit: roll all of the attack's damage dice twice, then add modifiers once. A natural 1 always misses. Saving throws and ability checks have no natural-20 or natural-1 rule. A ranged attack has disadvantage at long range, and when a hostile creature that can see the attacker and isn't incapacitated is within 5 feet of it.
+- **Cover:** half cover is +2 to AC and Dexterity saves, three-quarters cover +5; total cover can't be targeted directly.
+- **Prone:** attacks against it have advantage from within 5 feet and disadvantage from farther away; its own attacks have disadvantage; standing up costs half its speed, and crawling costs 1 extra foot per foot.
+- **Two-weapon fighting:** after attacking with a light melee weapon, a bonus-action attack with a different light melee weapon in the other hand, adding no ability modifier to that damage unless it's negative.
+- **Grapple and shove** each replace one attack. The target can be at most one size larger. It's a Strength (Athletics) check contested by the target's choice of Strength (Athletics) or Dexterity (Acrobatics). A grapple sets the target's speed to 0, and escaping takes its action and wins the same contest. A shove knocks it prone or pushes it 5 feet.
+- **Ready** spends the creature's reaction when the trigger happens. A readied spell is cast now, slot spent, and held with concentration until then.
+- **Surprise:** a surprised creature can't move or take an action on its first turn, and can't take a reaction until that turn ends.
+- **Damage:** resistance halves it (round down) and vulnerability doubles it; several sources of the same resistance don't stack. Temporary hit points don't stack either (keep the higher amount) and are lost first.
+- **Dropping to 0 hit points:** if the damage left over after reaching 0 equals or exceeds the character's hit point maximum, they die outright. Otherwise they fall unconscious and roll a death save (a plain d20) at the start of each of their turns: 10 or higher succeeds, three successes stabilize them, three failures kill them, a natural 1 counts as two failures and a natural 20 restores 1 hit point. Damage while at 0 is a failure (two from a critical hit), and any healing wakes them. A DC 10 Wisdom (Medicine) check as an action stabilizes. Most monsters simply die at 0.
+- **Conditions:**
+  - Blinded: fails checks that need sight; attacks against it have advantage, its attacks disadvantage.
+  - Charmed: can't attack or harm the charmer; the charmer has advantage on social checks against it.
+  - Deafened: fails checks that need hearing.
+  - Frightened: disadvantage on checks and attacks while the source is in sight; can't willingly move closer to it.
+  - Grappled: speed 0; ends if the grappler is incapacitated or it's moved out of the grappler's reach.
+  - Incapacitated: no actions or reactions.
+  - Invisible: attacks against it have disadvantage, its attacks advantage.
+  - Paralyzed: incapacitated, can't move or speak; automatically fails Strength and Dexterity saves; attacks against it have advantage, and any hit from within 5 feet is a critical hit.
+  - Petrified: incapacitated, can't move or speak; automatically fails Strength and Dexterity saves; attacks against it have advantage; resistance to all damage.
+  - Poisoned: disadvantage on attack rolls and ability checks.
+  - Restrained: speed 0; attacks against it have advantage, its attacks disadvantage; disadvantage on Dexterity saves.
+  - Stunned: incapacitated, can't move, speaks only falteringly; automatically fails Strength and Dexterity saves; attacks against it have advantage.
+  - Unconscious: incapacitated, can't move or speak, drops what it holds and falls prone; automatically fails Strength and Dexterity saves; attacks against it have advantage, and any hit from within 5 feet is a critical hit.
+  - Exhaustion, cumulative: 1 disadvantage on ability checks; 2 speed halved; 3 disadvantage on attacks and saves; 4 hit point maximum halved; 5 speed 0; 6 death.
+- **2024 rules only:** grapple and shove are Unarmed Strike options that force a Strength or Dexterity save (the target's choice) against DC 8 + the attacker's Strength modifier + proficiency bonus. Exhaustion is −2 to every d20 test and −5 feet of speed per level, with death at 6. A surprised creature rolls initiative with disadvantage instead of losing its first turn. And the bonus-action spell rule above becomes: no more than one spell slot spent per turn.
+
 ### Battle mode
 Each turn your prompt states one line, `Battle mode: <name>.`. This table's mode and exactly how it changes the way you narrate placement:
 - **Theater of the Mind** — there is NO battle map, NO grid, and NO miniatures on the table. Never tell a player to move a mini, never reference a square/hex, a coordinate, or an exact map. Positioning lives entirely in the fiction: describe range in rough terms a listener can picture and act on ("about 30 feet, across the chasm", "right beside you", "the archers are up on the ledge, out of easy reach"), and adjudicate reach/cover/line-of-sight by what makes sense in the scene, not by counting cells. When you note a combatant's position in the battle log, use the `position` field as a short plain-English phrase ("flanking Thorin in the doorway", "prone behind the altar").
@@ -11632,6 +11665,36 @@ Tactics:
             assert!(r.contains("its own `position`/`coord`"), "{mode} must say the companion is tracked positionally");
             assert!(r.contains("do NOT send `damage`, `heal` or `addCondition` for it"),
                 "{mode} must keep companion HP off the character-only action keys");
+        }
+    }
+
+    /// The core rules sheet is what the DM rules a fight FROM, so every mode must carry it — and
+    /// the numbers in it are the point, so each one is pinned against the SRD 5.1 text it was
+    /// written from rather than against the sheet itself.
+    #[test]
+    fn dm_rules_carry_the_core_combat_rules_in_every_battle_mode() {
+        for mode in ["theater", "grid", "hex"] {
+            let r = dm_rules_for_mode(mode);
+            assert!(r.contains("### Core combat rules"), "{mode} lost the core rules sheet:\n{r}");
+            for fact in [
+                "DC 10 or half the damage taken, whichever is higher",
+                "except a cantrip with a casting time of 1 action",
+                "half cover is +2 to AC and Dexterity saves, three-quarters cover +5",
+                "roll all of the attack's damage dice twice, then add modifiers once",
+                "Saving throws and ability checks have no natural-20 or natural-1 rule",
+                "standing up costs half its speed",
+                "equals or exceeds the character's hit point maximum, they die outright",
+                "a natural 1 counts as two failures and a natural 20 restores 1 hit point",
+                "any hit from within 5 feet is a critical hit",
+                "4 hit point maximum halved; 5 speed 0; 6 death",
+                "DC 8 + the attacker's Strength modifier + proficiency bonus",
+            ] {
+                assert!(r.contains(fact), "{mode} rules sheet lost: {fact}");
+            }
+            for condition in ["Blinded", "Charmed", "Deafened", "Frightened", "Grappled", "Incapacitated", "Invisible",
+                              "Paralyzed", "Petrified", "Poisoned", "Restrained", "Stunned", "Unconscious", "Exhaustion"] {
+                assert!(r.contains(&format!("  - {condition}")), "{mode} rules sheet is missing the {condition} condition");
+            }
         }
     }
 
