@@ -304,9 +304,10 @@ export function buildTurnPrompt(opts: {
   absent?: AbsenceMap;
   partySheets?: string;
   statBlocks?: string;
+  spellText?: string;
   resumingFight?: boolean;
 }): string {
-  const { party, spokenText, battleMode, speaker, planCheckIn, recalledSession, recalledMap, recalledChapter, battleLog, interruption, absent, partySheets, statBlocks, resumingFight } = opts;
+  const { party, spokenText, battleMode, speaker, planCheckIn, recalledSession, recalledMap, recalledChapter, battleLog, interruption, absent, partySheets, statBlocks, spellText, resumingFight } = opts;
   const parts: string[] = [];
   if (interruption) {
     parts.push(interruption.heard
@@ -344,6 +345,8 @@ ${recalledChapter.text}`);
     parts.push(`Active battle log (tracked outside your memory, ground truth, given fresh every turn — keep it current via the \`battleLog\` action):\n${battleLogText}`);
   }
   if (statBlocks) parts.push(statBlocks);
+  // Right before what was said, so the text sits next to the line that named the spell.
+  if (spellText) parts.push(spellText);
   parts.push(speaker
     ? `The player playing ${speaker} says: ${spokenText}`
     : `The DM (at the table, speaking) says: ${spokenText}`);

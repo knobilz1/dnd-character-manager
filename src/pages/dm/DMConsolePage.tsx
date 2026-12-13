@@ -22,6 +22,7 @@ import { hasKnownHp } from '../../utils/partyHp';
 import { parseDmReply, applyDmActions, applyBattleLog, maskInitiativeForPlayers, VOICE_CATALOG_IDS, PITCH_TAG_IDS, BATTLE_MODE_LABELS, BATTLE_MODES, isBattleMode } from '../../utils/dmActions';
 import type { BattleLog, BattleMode, PlacedEffect } from '../../utils/dmActions';
 import { loadMonsterIndex, statBlocksForBattle, type StatBlockBatch } from '../../utils/monsterStatBlocks';
+import { spellTextForTurn } from '../../utils/spellText';
 import { serializeBattle, parseSavedBattle } from '../../utils/savedBattle';
 import { resolvePlacedEffect, isExpired } from '../../utils/effectStyle';
 import { disputedCells } from '../../utils/boardCrossCheck';
@@ -1408,6 +1409,10 @@ export function DMConsolePage() {
   // emptied whenever that stops being true: the fight ends, the sitting ends, the provider
   // changes (a fresh conversation), or a turn fails over to another engine.
   const statBlocksSentRef = React.useRef<Set<string>>(new Set());
+  /** Spells whose full text this conversation already holds (spellText.ts). Cleared
+   *  only when the conversation itself starts over — unlike the stat blocks, NOT at
+   *  the end of a fight, since spells are cast outside fights just as often. */
+  const spellTextSentRef = React.useRef<Set<string>>(new Set());
   // DEV-only escape hatch, same idea as useCreatorStore's `__creator`: the log is React state
   // and never touches disk, so a headless harness has no other way to read what the DM actually
   // recorded — and `environment` is exactly the field whose bugs are invisible from the prose.
@@ -2510,6 +2515,7 @@ export function DMConsolePage() {
     }
     sessionIdRef.current = undefined;
     statBlocksSentRef.current.clear(); // the new conversation has seen none of them
+    spellTextSentRef.current.clear();
   }, [dmProvider]);
 
   /** Mirrors the ingestion-provider setting (and the local server address/model
@@ -2740,6 +2746,14 @@ export function DMConsolePage() {
           console.warn('Monster stat blocks unavailable this turn:', e);
         }
       }
+      // The rules text of any spell a player just named, if this conversation hasn't
+      // had it yet. Pure and synchronous: the spell data is already loaded for the sheets.
+      const spellText = spellTextForTurn({
+        party: live.current.party,
+        speaker,
+        spokenText,
+        alreadySent: spellTextSentRef.current,
+      });
       const prompt = buildTurnPrompt({
         party: live.current.party,
         spokenText,
@@ -2754,6 +2768,7 @@ export function DMConsolePage() {
         absent: live.current.absent,
         partySheets,
         statBlocks: statBlocks?.text,
+        spellText: spellText?.text,
         resumingFight: resumeFightPendingRef.current,
       });
       // EVERY turn stays on low effort. This used to bump to medium on plan-check
@@ -2787,8 +2802,13 @@ export function DMConsolePage() {
       turnsSincePlanCheckRef.current += 1;
       // A failed-over turn went to another engine's conversation, which holds none of the
       // blocks sent before it — start over so whoever answers next gets the full set.
-      if (reply.engine) statBlocksSentRef.current.clear();
-      else for (const key of statBlocks?.keys ?? []) statBlocksSentRef.current.add(key);
+      if (reply.engine) {
+        statBlocksSentRef.current.clear();
+        spellTextSentRef.current.clear();
+      } else {
+        for (const key of statBlocks?.keys ?? []) statBlocksSentRef.current.add(key);
+        for (const key of spellText?.keys ?? []) spellTextSentRef.current.add(key);
+      }
       if (live.current.battleLog?.combatants.length) resumeFightPendingRef.current = false;
 
       if (suppressNarrationRef.current) {
@@ -3504,6 +3524,7 @@ export function DMConsolePage() {
     }
     sessionIdRef.current = undefined;
     statBlocksSentRef.current.clear();
+    spellTextSentRef.current.clear();
     turnsSincePlanCheckRef.current = Infinity; // a new sitting starts with a fresh plan check-in
     queueRef.current = [];
     setTurns([]);
