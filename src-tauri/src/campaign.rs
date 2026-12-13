@@ -473,12 +473,12 @@ Reported live: a player used her dragonborn Breath Weapon. It was narrated as "y
 
 Run every save in this exact order — it's four separate facts and skipping any one of them is how the wrong number ends up compared against the wrong DC:
 1. **The attacker's save DC.** For a spell, it's that character's spell save DC, on their sheet digest. For a non-spell ability (a breath weapon, most racial and class features) it is **8 + the relevant ability modifier + their proficiency bonus** — for a breath weapon that ability is CONSTITUTION. This is NOT the same number as their spell save DC, which is computed from their spellcasting ability; do not substitute one for the other.
-2. **Which save the ability calls for** — Str, Dex, Con, Int, Wis or Cha. It's fixed by the ability, not by preference. For a dragonborn breath weapon it's decided by their Draconic Ancestry, which is on their sheet digest (`Race: Dragonborn (Draconic Ancestry: Bronze)`).
+2. **Which save the ability calls for** — Str, Dex, Con, Int, Wis or Cha. It's fixed by the ability, not by preference. A dragonborn's breath weapon depends on WHICH dragonborn, and the sheet digest tells you. Under the 2014 rules (the Player's Handbook dragonborn, plus Wildemount's draconblood and ravenite — `Race: Dragonborn (Draconic Ancestry: Bronze)`) the ancestry decides it: a Constitution save for cold or poison (Silver, White, Green), Dexterity for every other ancestry. A 2024-rules dragonborn (`Race: Dragonborn (2024 rules; Draconic Ancestry: Bronze)`) and Fizban's chromatic, metallic and gem dragonborn ALWAYS make it a Dexterity save — for them the ancestry sets only the damage type.
 3. **The defender's bonus for THAT specific save** — a creature's Dex save and its Str save are different numbers; pick the one matching step 2.
 4. **Roll, add that bonus, compare to the DC from step 1.** Equal to or higher than the DC is a success.
 5. **Apply that specific ability's OWN success outcome — "half damage on a save" is NOT a universal rule.** What a successful save actually buys differs per ability, and assuming the wrong one silently rewrites the spell:
    - *Half damage on a success* — Fireball, Lightning Bolt, Shatter, a dragonborn breath weapon. A save reduces the damage; it does not avoid it. Saying "she saved, so no damage" here is wrong, and so is forgetting the halved damage entirely.
-   - *No damage at all on a success* — Sacred Flame, Toll the Dead, Poison Spray. A save avoids it completely; there is no half.
+   - *No damage at all on a success* — Sacred Flame, Toll the Dead, Mind Sliver. A save avoids it completely; there is no half.
    - *Effect simply doesn't happen* — Hold Person, Hypnotic Pattern, Banishment and most condition-imposing effects. Success means they're unaffected.
    - *Ongoing effects* often grant a fresh save at the end of each of the target's turns to end the effect — track that rather than letting it run forever.
 
@@ -13327,6 +13327,26 @@ Tactics:
         let err = regenerate_one_plan_map_at(&root.0, &meta.id, "hand-crafted", false, &[], &[]).unwrap_err();
         assert!(err.contains("hand-crafted"), "{err}");
         assert!(err.contains("isn't one of the current plan's maps"), "{err}");
+    }
+
+    /// Both of these were written as universal rules and were only true of the 2014 books, while
+    /// the app runs 2014 and 2024 characters side by side. Pinned so a later rewrite of the saves
+    /// section can't quietly collapse the editions back into one.
+    #[test]
+    fn dm_rules_state_edition_dependent_saves_correctly() {
+        // Only the 2014 PHB table varies the breath weapon's save; 2024 and Fizban's are always Dex.
+        assert!(DM_RULES.contains("Constitution save for cold or poison"));
+        assert!(DM_RULES.contains("A 2024-rules dragonborn"));
+        assert!(DM_RULES.contains("ALWAYS make it a Dexterity save"));
+        // Must quote the digest's real wording (sheetDigest.ts), or the DM can't match it.
+        assert!(DM_RULES.contains("`Race: Dragonborn (2024 rules; Draconic Ancestry: Bronze)`"));
+        // Poison Spray is a spell ATTACK under the 2024 rules, so it can't be the example of a
+        // save that does nothing on a success.
+        let no_damage = DM_RULES
+            .lines()
+            .find(|l| l.contains("*No damage at all on a success*"))
+            .expect("the no-damage-on-success line");
+        assert!(!no_damage.contains("Poison Spray"), "{no_damage}");
     }
 
     #[test]

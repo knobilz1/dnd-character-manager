@@ -30,6 +30,15 @@ describe('the sheet digest carries race and the racial choices that decide mecha
     expect(digest).toContain('Race: Dragonborn (Draconic Ancestry: Bronze)');
   });
 
+  it('says when the race follows the 2024 rules, since both books call it "Dragonborn"', () => {
+    // DM_RULES quotes this exact line to tell the DM a 2024 breath weapon is always a Dex save.
+    const digest = buildSheetDigest(build({ raceId: 'dragonborn-2024', raceOptions: { 'draconic-ancestry': 'bronze' } }));
+    expect(digest).toContain('Race: Dragonborn (2024 rules; Draconic Ancestry: Bronze)');
+    // ...and a 2014 dragonborn must not pick it up.
+    const old = buildSheetDigest(build({ raceOptions: { 'draconic-ancestry': 'bronze' } }));
+    expect(old).not.toContain('2024 rules');
+  });
+
   it('still names the race when the ancestry was never picked', () => {
     const digest = buildSheetDigest(build({ raceOptions: {} }));
     // No parenthetical rather than an empty "()" — an unpicked choice is

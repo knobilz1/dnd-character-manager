@@ -84,13 +84,22 @@ export function buildSheetDigest(c: Character): string {
   // unqualified "Dragonborn" leaves the DM unable to resolve the ability
   // correctly even in principle. Reported live: a bronze dragonborn's breath
   // weapon was narrated as a weapon swing and resolved as an attack roll.
-  const raceName = getRace(c.raceId)?.name ?? c.raceId;
-  const racePicks = raceOptionGroups(c.raceId, d.totalLevel)
-    .map((g) => {
-      const chosen = g.options.find((o) => o.value === c.raceOptions?.[g.key]);
-      return chosen ? `${g.label}: ${chosen.label}` : null;
-    })
-    .filter((p): p is string => !!p);
+  const race = getRace(c.raceId);
+  const raceName = race?.name ?? c.raceId;
+  // The 2014 and 2024 books print the same name — "Dragonborn" — over different
+  // mechanics: a 2024 breath weapon is always a Dex save where the 2014 one turns
+  // on the ancestry. Without this the digest gave the DM no way to know which
+  // rules this character plays by. DM_RULES quotes this exact wording.
+  const edition = race?.sourceBook === 'PHB2024' ? ['2024 rules'] : [];
+  const racePicks = [
+    ...edition,
+    ...raceOptionGroups(c.raceId, d.totalLevel)
+      .map((g) => {
+        const chosen = g.options.find((o) => o.value === c.raceOptions?.[g.key]);
+        return chosen ? `${g.label}: ${chosen.label}` : null;
+      })
+      .filter((p): p is string => !!p),
+  ];
   if (raceName?.trim()) {
     lines.push(`Race: ${raceName}${racePicks.length ? ` (${racePicks.join('; ')})` : ''}`);
   }
