@@ -32,6 +32,24 @@ interface DmSheetOfferState {
   reopen: () => void;
 }
 
+/** Whether the DM holds a copy of this character that this device has never had:
+ *  newer than the sheet as opened AND newer than this device's own last save.
+ *
+ *  The last save is the one that matters. Saving stamps only the library's copy,
+ *  and that copy is what useDmPushSync sends, so after any edit the DM's copy IS
+ *  this device's last push. Compared against the open sheet alone, it looked newer,
+ *  and every time the DM republished (campaign load, roll call, End Session) the
+ *  player was asked to sync their own sheet back. */
+export function dmCopyIsNewer(
+  remote: { name: string; updatedAt: number } | null,
+  character: { name: string; updatedAt?: number },
+  savedAt: number,
+): boolean {
+  return !!remote
+    && remote.name.trim().toLowerCase() === character.name.trim().toLowerCase()
+    && remote.updatedAt > Math.max(character.updatedAt ?? 0, savedAt);
+}
+
 export const useDmSheetOfferStore = create<DmSheetOfferState>()((set, get) => ({
   remote: null,
   declined: 0,

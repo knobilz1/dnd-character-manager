@@ -3,7 +3,7 @@ import { useSettingsStore } from '../store/useSettingsStore';
 import { useLibraryStore } from '../store/useLibraryStore';
 import { useCharacterStore } from '../store/useCharacterStore';
 import { useSnapshotStore } from '../store/useSnapshotStore';
-import { useDmSheetOfferStore } from '../store/useDmSheetOfferStore';
+import { useDmSheetOfferStore, dmCopyIsNewer } from '../store/useDmSheetOfferStore';
 import { fetchSharedCharacter } from '../utils/dmConnect';
 import { Button, Dialog } from './ui';
 import type { Character } from '../types';
@@ -120,11 +120,11 @@ export function DmSyncOfferDialog({ character }: { character: Character }) {
   const decline = useDmSheetOfferStore((s) => s.decline);
   const reopen = useDmSheetOfferStore((s) => s.reopen);
   const { pull, busy, status, clearStatus } = usePull(character);
-
-  const newer =
-    remote &&
-    remote.name.trim().toLowerCase() === character.name.trim().toLowerCase() &&
-    remote.updatedAt > (character.updatedAt ?? 0);
+  // When this device last saved the character — see dmCopyIsNewer for why the
+  // sheet's own `updatedAt` isn't enough.
+  const savedAt = useLibraryStore((s) => s.characters.find((c) => c.id === character.id)?.updatedAt ?? 0);
+  // Spelled `remote !== null &&` so TypeScript narrows `remote` wherever `newer` is checked.
+  const newer = remote !== null && dmCopyIsNewer(remote, character, savedAt);
 
   const when = remote ? new Date(remote.updatedAt).toLocaleString() : '';
   return (

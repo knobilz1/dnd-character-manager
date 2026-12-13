@@ -14,7 +14,7 @@ import { isPreparedCaster as isPreparedCasterId, SKILL_ABILITY } from '../../dat
 import { armorPenalty } from '../../utils/armorProficiency';
 import { Button, Tabs, Dialog, StatBox, SectionHeader, ThemeToggleButton } from '../../components/ui';
 import { cn } from '../../utils/cn';
-import type { Condition, DamageType, SlotLevel } from '../../types';
+import type { Character, Condition, DamageType, SlotLevel } from '../../types';
 import { SpellPanel } from './SpellPanel';
 import { LevelUpDialog } from './LevelUpDialog';
 import { TraitsPanel } from './TraitsPanel';
@@ -199,6 +199,15 @@ export function SheetPage() {
     }
   }
 
+  /** The sheet exactly as load() put it in the store. Auto-save skips it, so only a
+   *  real edit saves. Saving on open used to stamp an untouched sheet as just
+   *  changed, and useDmPushSync then pushed it to the DM. The week after a missed
+   *  session that overwrote the DM's copy (the night someone else ran this
+   *  character) seconds after the sheet opened, before the player could even
+   *  answer DmSyncOfferDialog's "the DM has a newer copy". It also re-uploaded
+   *  every sheet merely viewed to Drive. */
+  const loadedRef = React.useRef<Character | null>(null);
+
   // Load character on mount. Falls back to the borrowed store so a character
   // lent by the DM for the evening (an absent player's, being run by whoever
   // is sitting next to them) opens as an ordinary sheet — same route, same
@@ -206,13 +215,23 @@ export function SheetPage() {
   // lives. Writes go back to the right store via useCharacterStore.save().
   React.useEffect(() => {
     const c = characters.find(c => c.id === id) ?? borrowed.find(b => b.id === id);
-    if (c) load(c);
+    if (c) {
+      load(c);
+      loadedRef.current = useCharacterStore.getState().character;
+    }
     else navigate('/');
   }, [id]);
 
   // Auto-save
   React.useEffect(() => {
-    if (!character) return;
+    // Only a real edit to THIS sheet saves. On the first render the store can still
+    // hold the last sheet opened (a different id), until load() lands. Treating that
+    // as an edit set the save-on-leave flag below, so an untouched sheet was saved
+    // and pushed on the way out, or at once under React's development double mount.
+    if (!character || character.id !== id || character === loadedRef.current) {
+      pendingSave.current = false;
+      return;
+    }
     const t = setTimeout(() => { save(); setSaved(true); setTimeout(() => setSaved(false), 1500); pendingSave.current = false; }, 1000);
     pendingSave.current = true;
     return () => clearTimeout(t);
