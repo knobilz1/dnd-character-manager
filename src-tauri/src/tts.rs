@@ -712,33 +712,43 @@ fn pitch_factor(pitch: Option<&str>, voice_id: &str) -> f64 {
 const MIN_NATIVE_SPEED: f64 = 0.5;
 
 /// Kokoro clip length against its `speed` input, relative to the length at
-/// speed 1.0 — the median over 5 voices × 5 lines, measured 2026-12-13 on the
-/// app's own model and version (kokoro-onnx 0.4.7, kokoro-v1.0.fp16.onnx).
-/// Kokoro does NOT stretch time evenly: slowing down lengthens a clip more
-/// than proportionally and speeding up shortens it less (fitted exponents ~1.4
-/// and ~0.66, with a visible step between 0.80 and 0.85), so `native / factor`
-/// left a compensated "small" line 11-12% slow. Across those 25 clips each
-/// point's 10th-90th percentile stayed within about ±4% of the median, which
-/// is how close the compensation gets for any one line. Interpolated, never
-/// extrapolated — pitch_compensated_speed clamps into this range. Re-measure
-/// (scratch script: synthesize a few lines per voice at each speed, divide by
-/// the speed-1.0 length, take medians) if the Kokoro model or version changes.
+/// speed 1.0, measured 2026-12-13 on the app's own model and version
+/// (kokoro-onnx 0.4.7, kokoro-v1.0.fp16.onnx): the median over 4 voices × 3
+/// lines at every 0.01 of speed. Kokoro does NOT stretch time evenly: slowing
+/// down lengthens a clip more than proportionally and speeding up shortens it
+/// less (fitted exponents ~1.4 and ~0.66), so `native / factor` left a
+/// compensated "small" line 11-12% slow. It also moves in steps — phoneme
+/// lengths are whole frames — the biggest between 0.80 and 0.81 (1.32 → 1.23),
+/// right beside the Default pace. A first table at 0.05 spacing drew a straight
+/// line across that step and left Default-pace pitched lines up to 4% off; at
+/// 0.01 they land within ±1.3%. Neighbours that didn't fall (measurement noise
+/// inside a step) are merged into one point at their mean, so the table falls
+/// strictly and pitch_compensated_speed can invert it.
+///
+/// Checked on lines and voices NOT used to build it, at all 7 pace presets ×
+/// 3 tags: median error at most 3.7% in either direction, except where
+/// MAX_NATIVE_SPEED binds — a "large" or "gruff" voice at the Fast/Faster paces
+/// would need more speed than the cap allows and stays up to 20% slow, about as
+/// slow as before this compensation existed. Any single line can sit a few
+/// percent either side of the median. Interpolated, never extrapolated —
+/// pitch_compensated_speed clamps into this range. Re-measure (synthesize a
+/// few lines per voice at each speed, divide by the speed-1.0 length, take
+/// medians) if the Kokoro model or version changes.
 const KOKORO_DURATION_BY_SPEED: &[(f64, f64)] = &[
-    (0.50, 2.101),
-    (0.55, 1.933),
-    (0.60, 1.743),
-    (0.65, 1.594),
-    (0.70, 1.490),
-    (0.75, 1.359),
-    (0.80, 1.322),
-    (0.85, 1.168),
-    (0.90, 1.071),
-    (0.95, 1.031),
-    (1.00, 1.000),
-    (1.05, 0.954),
-    (1.10, 0.933),
-    (1.15, 0.905),
-    (1.20, 0.886),
+    (0.50, 2.0762), (0.51, 2.0572), (0.52, 2.0096), (0.53, 1.9739), (0.54, 1.9356),
+    (0.55, 1.9162), (0.56, 1.9017), (0.57, 1.8893), (0.58, 1.7737), (0.59, 1.7430),
+    (0.60, 1.7288), (0.61, 1.7051), (0.62, 1.6284), (0.63, 1.6198), (0.64, 1.5938),
+    (0.65, 1.5827), (0.66, 1.5702), (0.67, 1.5230), (0.68, 1.5022), (0.69, 1.4911),
+    (0.70, 1.4801), (0.71, 1.4607), (0.72, 1.4213), (0.73, 1.4097), (0.74, 1.3952),
+    (0.75, 1.3586), (0.76, 1.3513), (0.77, 1.3505), (0.78, 1.3360), (0.79, 1.3305),
+    (0.80, 1.3210), (0.81, 1.2255), (0.82, 1.2119), (0.83, 1.1872), (0.84, 1.1794),
+    (0.85, 1.1654), (0.86, 1.1175), (0.87, 1.0878), (0.88, 1.0801), (0.89, 1.0750),
+    (0.90, 1.0667), (0.91, 1.0529), (0.92, 1.0433), (0.93, 1.0335), (0.94, 1.0302),
+    (0.95, 1.0277), (0.965, 1.0251), (0.98, 1.0151), (0.99, 1.0133), (1.00, 1.0000),
+    (1.01, 0.9787), (1.02, 0.9749), (1.03, 0.9658), (1.04, 0.9541), (1.05, 0.9530),
+    (1.06, 0.9503), (1.07, 0.9500), (1.08, 0.9446), (1.09, 0.9350), (1.10, 0.9310),
+    (1.11, 0.9235), (1.12, 0.9217), (1.13, 0.9188), (1.14, 0.9126), (1.15, 0.8997),
+    (1.16, 0.8956), (1.17, 0.8923), (1.18, 0.8917), (1.19, 0.8843), (1.20, 0.8798),
 ];
 
 /// Pure: interpolates KOKORO_DURATION_BY_SPEED at `speed` (clamped to the
