@@ -554,6 +554,7 @@ Combat state — round, initiative order, whose turn it is, each combatant's rou
 - **Companions that are OUT are combatants too.** A party status line may carry an indented `↳ <name> — <player character>'s companion, OUT:` entry — a ranger's beast, a familiar, a steel defender. That is a real creature standing on the battlefield, not a feature on its owner's sheet, so it gets everything any other combatant gets: its own entry in `combatants` with `side: "ally"`, its own place in `initiative`, and its own `position`/`coord` that you update whenever it moves. It is also a physical miniature on the table, so it needs a real starting square: on a prepared map, count it as one more body inside the `Party:` start zone and give it a specific cell there, exactly as you would a player. Never fold it into its owner's entry, and never leave it off the log because the fight "is really about" the players — an untracked beast is one nobody can act around. Its HP belongs to its own player, who tracks it on their sheet: keep only the rough band in the log, and do NOT send `damage`, `heal` or `addCondition` for it — those keys reach player characters only, so aiming one at a beast either does nothing or lands on the wrong person. Say what happened to it in your narration and let its player mark it down. Like the player characters themselves, a companion is not an NPC — never `rememberEntity` it.
 - Each following turn, send a `battleLog` with ONLY what changed — a combatant is upserted by name, so anyone you don't mention is left exactly as-is (you never have to restate the whole roster to avoid losing someone). Update `active`/`round` as the turn order advances, and a combatant's `hp`/`conditions`/`position` as they take hits, gain conditions, or move.
 - Use `removeCombatant: ["Goblin2"]` when someone leaves the fight for good (dead and gone, fled off the scene). A downed-but-present PC should stay in the log with `hp: "down"`, not be removed.
+- **Stopping for the night is not the end of a fight.** If the table wraps up mid-fight, do NOT send `endBattle`: the app saves the fight exactly as it stands, and next session hands it back to you to resume from the same round and turn. Send `endBattle` only when the fight is really over — one side won, fled, surrendered, or it turned into a conversation.
 - When the fight is over, send `endBattle: true` together with a one- or two-sentence `battleResult` — who won, any casualties or lasting conditions, and notable loot or consequences. Only that result is saved to the campaign's memory; the blow-by-blow log is wiped. Don't separately `remember` the same outcome — `battleResult` already records it (do still use `rememberEntity`/`rememberLocation` for a new NPC or place that combat introduced).
 
 ### Running a fight on a prepared battle map
@@ -10197,6 +10198,46 @@ pub fn set_battle_mode(app: AppHandle, id: String, mode: String) -> Result<Strin
     set_battle_mode_at(&campaigns_root(&app)?, &id, &mode)
 }
 
+/// A fight the table stopped in the middle of, saved where the rest of the campaign
+/// lives. Until this existed the Active Battle Log was React state only, so ending the
+/// session or closing the app mid-fight threw away the round, the turn order, every HP
+/// and position — and the next sitting's DM, starting a fresh conversation, had nothing
+/// to resume from but a prose recap. Opaque to the backend: DMConsolePage owns the
+/// shape (savedBattle.ts) and validates it on the way back in, so this only stores it.
+const ACTIVE_BATTLE_FILE: &str = "active_battle.json";
+
+/// Pure: the campaign's saved unfinished fight, or None when there isn't one.
+fn read_active_battle_at(root: &Path, id: &str) -> Result<Option<String>, String> {
+    let text = read_optional(&campaign_dir_at(root, id)?.join(ACTIVE_BATTLE_FILE));
+    Ok(if text.trim().is_empty() { None } else { Some(text) })
+}
+
+/// Pure: saves the fight (`Some`) or clears it (`None`, when it really ends). Clearing
+/// one that was never saved is success, not an error — most fights end that way.
+fn save_active_battle_at(root: &Path, id: &str, battle: Option<&str>) -> Result<(), String> {
+    let path = campaign_dir_at(root, id)?.join(ACTIVE_BATTLE_FILE);
+    match battle {
+        Some(json) => write_atomic(&path, json),
+        None => match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Couldn't clear the saved fight: {e}")),
+        },
+    }
+}
+
+/// Read the campaign's unfinished fight — once per campaign switch, like read_battle_mode.
+#[tauri::command]
+pub fn read_active_battle(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    read_active_battle_at(&campaigns_root(&app)?, &id)
+}
+
+/// Save the campaign's fight after every change to it, or clear it when it ends.
+#[tauri::command]
+pub fn save_active_battle(app: AppHandle, id: String, battle: Option<String>) -> Result<(), String> {
+    save_active_battle_at(&campaigns_root(&app)?, &id, battle.as_deref())
+}
+
 /// Upserts one named NPC/faction/creature from a turn's dm-actions
 /// `rememberEntity` array — see DMConsolePage's runTurn.
 #[tauri::command]
@@ -11668,6 +11709,17 @@ Tactics:
         }
     }
 
+    /// `endBattle` deletes the saved fight, so a DM that sends it when the players say "let's
+    /// stop here" throws away exactly what active_battle.json exists to keep.
+    #[test]
+    fn dm_rules_say_stopping_mid_fight_is_not_ending_it_in_every_battle_mode() {
+        for mode in ["theater", "grid", "hex"] {
+            let r = dm_rules_for_mode(mode);
+            assert!(r.contains("Stopping for the night is not the end of a fight"), "{mode} lost the paused-fight rule:\n{r}");
+            assert!(r.contains("do NOT send `endBattle`"), "{mode} must say not to end a paused fight");
+        }
+    }
+
     /// The core rules sheet is what the DM rules a fight FROM, so every mode must carry it — and
     /// the numbers in it are the point, so each one is pinned against the SRD 5.1 text it was
     /// written from rather than against the sheet itself.
@@ -11775,6 +11827,28 @@ Tactics:
         assert!(after_theater.contains("- **Theater of the Mind**"), "{after_theater}");
         assert!(!after_theater.contains("- **Grid**"), "stale mode must be gone: {after_theater}");
         assert!(!after_theater.contains("### Running a fight on a prepared battle map"), "map protocol must go with Grid: {after_theater}");
+    }
+
+    #[test]
+    fn an_unfinished_fight_survives_to_the_next_read_and_is_gone_once_cleared() {
+        let root = Scratch::new("active_battle_roundtrip");
+        let id = create_campaign_at(&root.0, &intake("Mid Fight")).unwrap().id;
+        assert_eq!(read_active_battle_at(&root.0, &id).unwrap(), None);
+        // Clearing a fight that was never saved is the ordinary end of most fights.
+        save_active_battle_at(&root.0, &id, None).unwrap();
+        save_active_battle_at(&root.0, &id, Some(r#"{"version":1}"#)).unwrap();
+        assert_eq!(read_active_battle_at(&root.0, &id).unwrap().as_deref(), Some(r#"{"version":1}"#));
+        save_active_battle_at(&root.0, &id, None).unwrap();
+        assert_eq!(read_active_battle_at(&root.0, &id).unwrap(), None);
+        assert!(!root.0.join(&id).join(ACTIVE_BATTLE_FILE).exists());
+    }
+
+    #[test]
+    fn the_saved_fight_never_writes_outside_its_campaign() {
+        let root = Scratch::new("active_battle_escape");
+        assert!(save_active_battle_at(&root.0, "../outside", Some("{}")).is_err());
+        assert!(read_active_battle_at(&root.0, "../outside").is_err());
+        assert!(!root.0.parent().unwrap().join("outside").join(ACTIVE_BATTLE_FILE).exists());
     }
 
     #[test]

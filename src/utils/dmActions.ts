@@ -447,6 +447,31 @@ function sanitizeBattleLogUpdate(raw: unknown, warnings: string[]): BattleLogUpd
   return update;
 }
 
+/** A whole Active Battle Log read back from somewhere the model didn't just write — the
+ *  campaign's saved unfinished fight (savedBattle.ts). Same field-by-field checks as a
+ *  `battleLog` action, so a hand-edited or half-written file can't put anything into the
+ *  log that the DM's own updates couldn't. Null when it isn't a log with combatants. */
+export function sanitizeBattleLog(raw: unknown): BattleLog | null {
+  const update = sanitizeBattleLogUpdate(raw, []);
+  if (!update?.combatants?.length) return null;
+  return applyBattleLog(null, update);
+}
+
+// Written as records so adding a shape or family to the types fails the typecheck here
+// until it's added — otherwise a saved fight holding the new kind would be dropped on load.
+const EFFECT_SHAPES = new Set(Object.keys({ sphere: 1, cylinder: 1, cube: 1, cone: 1, line: 1 } satisfies Record<PlacedEffect['shape'], 1>));
+const EFFECT_FAMILIES = new Set(Object.keys({
+  fire: 1, cold: 1, poison: 1, web: 1, radiant: 1, necrotic: 1, force: 1, fog: 1, nature: 1, lightning: 1,
+} satisfies Record<EffectFamily, 1>));
+
+/** A placed spell area read back from the saved fight — the full resolved shape, since
+ *  the TV window draws exactly these numbers. */
+export const isPlacedEffect = (x: unknown): x is PlacedEffect =>
+  isPlainObject(x) && isStr(x.id) && isStr(x.name) && isStr(x.shape) && EFFECT_SHAPES.has(x.shape) &&
+  isFiniteNum(x.ft) && (x.widthFt === undefined || isFiniteNum(x.widthFt)) && isHexPosition(x.at) &&
+  (x.angleDeg === undefined || isFiniteNum(x.angleDeg)) && isFiniteNum(x.castRound) &&
+  (x.durationRounds === null || isFiniteNum(x.durationRounds)) && isStr(x.family) && EFFECT_FAMILIES.has(x.family);
+
 /** Validates a scalar (non-array) field's type, warning and dropping it if
  *  wrong rather than passing a wrongly-typed value through. */
 function sanitizeScalar<T>(raw: unknown, fieldName: string, isValid: (x: unknown) => x is T, warnings: string[]): T | undefined {

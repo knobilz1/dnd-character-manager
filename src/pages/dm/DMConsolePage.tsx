@@ -22,6 +22,7 @@ import { hasKnownHp } from '../../utils/partyHp';
 import { parseDmReply, applyDmActions, applyBattleLog, maskInitiativeForPlayers, VOICE_CATALOG_IDS, PITCH_TAG_IDS, BATTLE_MODE_LABELS, BATTLE_MODES, isBattleMode } from '../../utils/dmActions';
 import type { BattleLog, BattleMode, PlacedEffect } from '../../utils/dmActions';
 import { loadMonsterIndex, statBlocksForBattle, type StatBlockBatch } from '../../utils/monsterStatBlocks';
+import { serializeBattle, parseSavedBattle } from '../../utils/savedBattle';
 import { resolvePlacedEffect, isExpired } from '../../utils/effectStyle';
 import { disputedCells } from '../../utils/boardCrossCheck';
 import { battleMapToPngDataUrl, battleMapFloorsToPngs, battleMapToPdfBytes, parseBattleMapFloors, parseCellRefToken, floorStairLinks, preloadBattleTileSprites, preloadResolvedTileArt, setActiveTileStyle, type MapTileArt, type MapTerrain, type FloorStairLink } from '../../utils/battleMapRender';
@@ -1394,8 +1395,9 @@ export function DMConsolePage() {
   const [previewingKey, setPreviewingKey] = React.useState<string | null>(null);
   // The Active Battle Log for the current encounter — full combat state (round,
   // initiative, per-combatant status, positions, environment) held here as
-  // ground truth, NOT stored in Character and NOT persisted to disk (per-sitting;
-  // only the outcome is saved, on endBattle). The DM updates it via the
+  // ground truth, NOT stored in Character. Saved to the campaign folder on every
+  // change so a fight survives the table stopping mid-way (savedBattle.ts) — and
+  // deleted when it ends, when only the outcome goes to memory. The DM updates it via the
   // `battleLog`/`removeCombatant` dm-actions (merged by applyBattleLog) and
   // `endBattle`; it's fed back every turn via dmPrompt.ts's battleLogStatusText
   // so a long fight can't lose state when the model's context compacts.
@@ -1417,6 +1419,23 @@ export function DMConsolePage() {
   // Same lifetime as battleLog — ephemeral, cleared on endBattle — and shown ONLY on
   // the popped-out TV window, in grid mode only. Never broadcast to player devices.
   const [placedEffects, setPlacedEffects] = React.useState<PlacedEffect[]>([]);
+  // The campaign the fight in memory belongs to. Set only once that campaign's saved
+  // fight (or the lack of one) has been read back, so the save below can never write one
+  // campaign's fight into another's folder in the middle of a switch.
+  const battleOwnerRef = React.useRef<string | null>(null);
+  // The next turn opens a DM conversation that has never seen this fight — it was read
+  // back from disk, or carried over a session end — so it gets savedBattle.ts's
+  // RESUMED_FIGHT_NOTE rather than meeting the log cold and starting the fight over.
+  const resumeFightPendingRef = React.useRef(false);
+  // Every change to the fight is saved, so End Session, closing the app or a crash loses
+  // nothing. A null log is skipped on purpose: a campaign switch passes through one, and
+  // the null that really means "it's over" deletes the save itself, in endBattleCleanup.
+  React.useEffect(() => {
+    const id = battleOwnerRef.current;
+    if (!id || battleLog === null) return;
+    invoke('save_active_battle', { id, battle: serializeBattle(battleLog, placedEffects) })
+      .catch((e) => console.warn('Could not save the fight in progress:', e));
+  }, [battleLog, placedEffects]);
   // The campaign's positioning style (theater / grid / hex), loaded per campaign
   // from the backend (read_battle_mode) and sent to the DM every turn. Ref so
   // runTurn/drainQueue (which close over refs, not state) read the live value.
@@ -1948,6 +1967,12 @@ export function DMConsolePage() {
     // Walk-on voices are scoped to the campaign that minted them — a tag like
     // "[Old Man]:" means a different person in a different campaign.
     ephemeralVoicesRef.current = {};
+    // The fight in memory belongs to the campaign being left, which already has it saved;
+    // this campaign's own unfinished fight, if any, is read back below.
+    battleOwnerRef.current = null;
+    resumeFightPendingRef.current = false;
+    setBattleLog(null);
+    setPlacedEffects([]);
     if (!activeCampaignId) {
       campaignPlanRef.current = '';
       npcVoicesRef.current = {};
@@ -1979,6 +2004,29 @@ export function DMConsolePage() {
         setNpcVoices(voices);
       })
       .catch(() => { npcVoicesRef.current = {}; setNpcVoices({}); });
+    // A fight this campaign stopped in the middle of — last session, or before the app
+    // was closed. A fresh load is always a fresh DM conversation, so it gets the resume
+    // note; players' devices get the turn order back.
+    const battleCampaignId = activeCampaignId;
+    invoke<string | null>('read_active_battle', { id: battleCampaignId })
+      .then((json) => {
+        if (live.current.campaignId !== battleCampaignId) return;
+        const saved = parseSavedBattle(json);
+        if (saved) {
+          setBattleLog(saved.battleLog);
+          setPlacedEffects(saved.placedEffects);
+          resumeFightPendingRef.current = true;
+          if (saved.battleLog.initiative?.length) {
+            invoke('set_broadcast_initiative', { initiative: maskInitiativeForPlayers(saved.battleLog) })
+              .catch((e) => console.warn('Failed to republish the turn order:', e));
+          }
+        }
+        battleOwnerRef.current = battleCampaignId;
+      })
+      .catch((e) => {
+        console.warn('Could not read a saved fight for this campaign:', e);
+        if (live.current.campaignId === battleCampaignId) battleOwnerRef.current = battleCampaignId;
+      });
 
     // Sync everyone already at the table into this campaign's party.md —
     // characters are often pushed over LAN before the campaign gets picked
@@ -2706,6 +2754,7 @@ export function DMConsolePage() {
         absent: live.current.absent,
         partySheets,
         statBlocks: statBlocks?.text,
+        resumingFight: resumeFightPendingRef.current,
       });
       // EVERY turn stays on low effort. This used to bump to medium on plan-check
       // turns; changing effort mid-session throws away the whole prompt cache, so
@@ -2740,6 +2789,7 @@ export function DMConsolePage() {
       // blocks sent before it — start over so whoever answers next gets the full set.
       if (reply.engine) statBlocksSentRef.current.clear();
       else for (const key of statBlocks?.keys ?? []) statBlocksSentRef.current.add(key);
+      if (live.current.battleLog?.combatants.length) resumeFightPendingRef.current = false;
 
       if (suppressNarrationRef.current) {
         // Interrupted before this turn finished — stopSpeakingAndClearQueue
@@ -3458,7 +3508,10 @@ export function DMConsolePage() {
     queueRef.current = [];
     setTurns([]);
     setWarning(null);
-    setBattleLog(null); // the battle log is per-sitting/per-campaign, never persisted to disk
+    // A fight still going when the session ends is NOT over: the table just stopped. It
+    // stays (already saved to the campaign folder), and the next sitting's brand-new DM
+    // conversation is told it is resuming one rather than meeting the log cold.
+    if (live.current.battleLog?.combatants.length) resumeFightPendingRef.current = true;
     // Tonight's attendance dies with tonight. Next week is a different room,
     // and the next sitting re-gates on its own roll call.
     setAbsent({});
@@ -4581,6 +4634,13 @@ export function DMConsolePage() {
    */
   function endBattleCleanup() {
     setBattleLog(null);
+    // Over for real, so the saved copy goes too — the next load must not resurrect it.
+    resumeFightPendingRef.current = false;
+    const owner = battleOwnerRef.current;
+    if (owner) {
+      invoke('save_active_battle', { id: owner, battle: null })
+        .catch((e) => console.warn('Could not clear the saved fight:', e));
+    }
     // The next fight resends its creatures' blocks, even a rematch with the same goblins:
     // by then this fight's copies may be far back in a long transcript.
     statBlocksSentRef.current.clear();

@@ -101,6 +101,8 @@ pub fn run() {
       campaign::append_memory_note,
       campaign::read_battle_mode,
       campaign::set_battle_mode,
+      campaign::read_active_battle,
+      campaign::save_active_battle,
       campaign::append_entity_fact,
       campaign::append_location_fact,
       campaign::upsert_party_member,

@@ -2,6 +2,7 @@ import type { BookId, Character } from '../types';
 import type { BattleLog, BattleMode } from './dmActions';
 import { BATTLE_MODE_LABELS } from './dmActions';
 import { BOOKS } from '../data/books';
+import { RESUMED_FIGHT_NOTE } from './savedBattle';
 import { hasKnownHp } from './partyHp';
 import { activeCompanions, computeCompanionDerived } from './companion';
 import { computeCharacterDerived } from '../hooks/useCharacterDerived';
@@ -285,7 +286,10 @@ export function battleLogStatusText(log: BattleLog): string {
  *  secrecy runs the other way: players don't see the DM's side.
  *  `statBlocks` is the other half of that: the official stat blocks of creatures
  *  that just joined the fight (monsterStatBlocks.ts's statBlocksForBattle), sent
- *  once per creature per fight, right after the battle log they belong to. */
+ *  once per creature per fight, right after the battle log they belong to.
+ *  `resumingFight` is set on the first turn of a new DM conversation that inherits
+ *  a fight already in progress (savedBattle.ts): the log alone would read like any
+ *  other turn of a fight, and a DM meeting it cold tends to start it over. */
 export function buildTurnPrompt(opts: {
   party: Character[];
   spokenText: string;
@@ -300,8 +304,9 @@ export function buildTurnPrompt(opts: {
   absent?: AbsenceMap;
   partySheets?: string;
   statBlocks?: string;
+  resumingFight?: boolean;
 }): string {
-  const { party, spokenText, battleMode, speaker, planCheckIn, recalledSession, recalledMap, recalledChapter, battleLog, interruption, absent, partySheets, statBlocks } = opts;
+  const { party, spokenText, battleMode, speaker, planCheckIn, recalledSession, recalledMap, recalledChapter, battleLog, interruption, absent, partySheets, statBlocks, resumingFight } = opts;
   const parts: string[] = [];
   if (interruption) {
     parts.push(interruption.heard
@@ -334,6 +339,7 @@ ${recalledChapter.text}`);
     parts.push('Map readiness check: before replying, check battle_maps/index.md. If a real fight is taking shape here, use `recallMap` when a matching map exists; otherwise request one NOW by ending your reply with exactly ```dm-actions {"makeMap":"one-line fight and location description"} ```. Do not wait for initiative.');
   }
   const battleLogText = battleLog ? battleLogStatusText(battleLog) : '';
+  if (battleLogText && resumingFight) parts.push(RESUMED_FIGHT_NOTE);
   if (battleLogText) {
     parts.push(`Active battle log (tracked outside your memory, ground truth, given fresh every turn — keep it current via the \`battleLog\` action):\n${battleLogText}`);
   }
